@@ -26,18 +26,10 @@ const PERTURBANCE = 0.03;
 // derive the per-rate wave and damping so the 75 px/s speed and wall-clock decay hold.
 const REFERENCE_RATE = 22.5;
 const REFERENCE_WAVE = 2.0;
-// The water runs on a fixed wall-clock step, independent of the panel's refresh rate. The
-// solver is the frame's dominant cost (one step is several times the paint), so 60 Hz keeps
-// the frame budget while rendering can run at 120, 240, 1100 Hz or anything else.
-const SIM_HZ = 60;
-const SIM_STEP = 1 / SIM_HZ;
-const SIM_DAMPING = Math.pow(0.995, 60 / SIM_HZ);
-// Jury stability for the damped five-point stencil: wave < 1 + damping.
-const SIM_WAVE = MIN(
-    REFERENCE_WAVE * (REFERENCE_RATE / SIM_HZ) * (REFERENCE_RATE / SIM_HZ),
-    (1 + SIM_DAMPING) * 0.95,
-);
-// At most this many catch-up steps per call; beyond that the host is too far behind.
+// The water runs on a fixed wall-clock step, independent of the panel's refresh rate. 60 Hz
+// keeps the frame budget (the solver dominates); 120 Hz is smoother and roughly doubles the
+// solver cost. Both keep the same wave speed and decay per second. The panel's Sim button
+// switches them.
 const MAX_SIM_STEPS = 4;
 // A backstop for the solver: real amplitudes are ~0.02 and a full charge is ~0.3, so this
 // never fires in normal use, but it stops any divergence from reaching Infinity/NaN.
@@ -61,6 +53,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => Uint8Array} paint
  * @property {(mode: "ripples" | "food") => void} setInteraction
  * @property {(on: boolean) => void} setUnroll
+ * @property {(hz: number) => void} setSimHz
  * @property {(speed: number) => void} setFishSpeed
  * @property {(w: number, h: number) => void} setSize
  * @property {() => void} reset
@@ -197,6 +190,14 @@ function makeStage(width, height) {
     let write = new Float32Array(cells);
     let active = false;
     let accumulator = 0;
+    let simHz = 60;
+    let simStep = 1 / simHz;
+    let simDamping = Math.pow(0.995, 60 / simHz);
+    // Jury stability for the damped five-point stencil: wave < 1 + damping.
+    let simWave = MIN(
+        REFERENCE_WAVE * (REFERENCE_RATE / simHz) * (REFERENCE_RATE / simHz),
+        (1 + simDamping) * 0.95,
+    );
     let holding = false;
     let dragging = false;
     let hold = 0;
@@ -410,8 +411,8 @@ function makeStage(width, height) {
         let peak = 0;
         const current = read;
         const next = write;
-        const waveNow = SIM_WAVE;
-        const dampNow = SIM_DAMPING;
+        const waveNow = simWave;
+        const dampNow = simDamping;
         const simRow = SIM_W * 2;
 
         // Interior: every neighbour exists, so no boundary tests run. This is nearly all of
@@ -481,6 +482,21 @@ function makeStage(width, height) {
         }
         foodDown = false;
         dragging = false;
+    }
+
+    /** @param {number} hz */
+    function setSimHz(hz) {
+        const next = hz >= 120 ? 120 : 60;
+        if (next === simHz) {
+            return;
+        }
+        simHz = next;
+        simStep = 1 / simHz;
+        simDamping = Math.pow(0.995, 60 / simHz);
+        const raw = REFERENCE_WAVE * (REFERENCE_RATE / simHz) * (REFERENCE_RATE / simHz);
+        const limit = (1 + simDamping) * 0.95;
+        simWave = raw > limit ? limit : raw;
+        accumulator = 0;
     }
 
     /** @param {boolean} on */
@@ -614,6 +630,7 @@ function makeStage(width, height) {
     return {
         setInteraction,
         setUnroll,
+        setSimHz,
         setFishSpeed,
         setSize,
         reset,
@@ -630,9 +647,9 @@ function makeStage(width, height) {
             }
             accumulator += dt > 0.25 ? 0.25 : dt;
             let ran = 0;
-            while (accumulator >= SIM_STEP && ran < MAX_SIM_STEPS) {
-                simulate(SIM_STEP);
-                accumulator -= SIM_STEP;
+            while (accumulator >= simStep && ran < MAX_SIM_STEPS) {
+                simulate(simStep);
+                accumulator -= simStep;
                 ran += 1;
             }
             if (ran >= MAX_SIM_STEPS) {

@@ -80,14 +80,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.29";
+const BUILD = "2026-12-05.30";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns and leaving a small wake from its back and tail. Switch Drops to flakes to scatter food; the koi seeks and eats it. Render at .25x, .5x, 1x or 2x. Reset sim clears the field and the koi if it goes haywire. The Koi top speed slider sets its chase speed. The texture is sampled bilinearly, so the grid stays smooth at 1x and 2x. Loop switches the shader between the scrolling and 2x unrolled loops. Dragging cancels the charge and leaves a trail of impulses instead. The FPS button (host / 60 / 240 / display) caps the render, while the water solves on a fixed 60 Hz wall-clock step independent of the frame rate." },
+    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns and leaving a small wake from its back and tail. Switch Drops to flakes to scatter food; the koi seeks and eats it. Render at .25x, .5x, 1x or 2x. Reset sim clears the field and the koi if it goes haywire. The Koi top speed slider sets its chase speed. The texture is sampled bilinearly, so the grid stays smooth at 1x and 2x. Loop switches the shader between the scrolling and 2x unrolled loops. Dragging cancels the charge and leaves a trail of impulses instead. The FPS button (host / 60 / 240 / display) caps the render, while the water solves on a fixed wall-clock step independent of the frame rate. Sim switches that step between 60 and 120 Hz." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -117,7 +117,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
-    /** @type {Stage & { setInteraction: (mode: "ripples" | "food") => void, setUnroll: (on: boolean) => void, setFishSpeed: (speed: number) => void, setSize: (w: number, h: number) => void, reset: () => void }} */
+    /** @type {Stage & { setInteraction: (mode: "ripples" | "food") => void, setUnroll: (on: boolean) => void, setSimHz: (hz: number) => void, setFishSpeed: (speed: number) => void, setSize: (w: number, h: number) => void, reset: () => void }} */
     const displacementStage = displacement.new(DISPLACEMENT_W, DISPLACEMENT_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
@@ -135,6 +135,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let displacementMode = "ripples";
     let displacementScaleIndex = 0;
     let displacementUnroll = false;
+    let displacementSim120 = false;
 
     /**
      * @param {Mode} id
@@ -514,6 +515,20 @@ module.exports = plugin.defineWindow((ctx) => {
                             onPress: view.Handler(() => {
                                 displacementUnroll = !displacementUnroll;
                                 displacementStage.setUnroll(displacementUnroll);
+                                paintNow = true;
+                                changed.Fire();
+                            }),
+                        })
+                    );
+                    controls.push(
+                        ui.button({
+                            key: "displacement-sim",
+                            text: displacementSim120 ? "Sim: 120 Hz" : "Sim: 60 Hz",
+                            size: "small",
+                            variant: displacementSim120 ? "primary" : "ghost",
+                            onPress: view.Handler(() => {
+                                displacementSim120 = !displacementSim120;
+                                displacementStage.setSimHz(displacementSim120 ? 120 : 60);
                                 paintNow = true;
                                 changed.Fire();
                             }),
