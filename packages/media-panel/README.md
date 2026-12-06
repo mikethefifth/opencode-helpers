@@ -100,6 +100,23 @@ Two things here are not obvious and cost an afternoon each if missed:
 
 The app's renderer refuses `file://` resources (the log shows `Not allowed to load local resource: file://…`), so an item whose only source is a path cannot preview: a harvested video shows the tile and the lightbox frame, but plays nothing. Items that also carry inline `data:` bytes (most images) preview normally, and every item can still be revealed in Finder or jumped back to.
 
+## Rune
+
+Rune (the Rust desktop) does not load Electron bundles, so this package also ships a Rune plugin:
+`rune/plugin.toml` (id `jakedowns-media`, contract 1.15) and `rune/init.js`.
+
+It reads the same transcript through `Server.Resource("/api/session/<id>/message?limit=200&order=desc")`
+and lists Media / Files / Links with Reveal, Open and Chat per row. Image rows draw a 34 px
+thumbnail through `Images.Load(…, { maxSize: 96 })` (inline bytes, `media:<hash>` refs and http(s)
+all work); anything else keeps the file's type icon, so a media-heavy session still opens cheaply.
+
+~~~sh
+sh scripts/install-rune.sh media-panel      # copy rune/ into Rune's plugins folder
+"/Applications/OpenCode (Rune).app/Contents/MacOS/opencode-desktop" --plugin-index   # check it loaded
+~~~
+
+See `rune/README.md` for the typecheck command and the enable step (Rune asks once per file change).
+
 ## Build
 
 The workspace node_modules are Linux binaries, so build out of place:

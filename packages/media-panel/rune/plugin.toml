@@ -1,0 +1,5 @@
+id = "jakedowns-media"
+name = "Media"
+version = "1.0.0"
+contract = "1.15"
+description = "A session's images, videos, files and links, beside the conversation"

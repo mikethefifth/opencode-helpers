@@ -84,6 +84,7 @@ const LIMITATION =
 const CURATED = [
     { id: "jakedowns-progress:progress", title: "Progress", icon: "checklist", order: 110 },
     { id: "jakedowns-inbox:main", title: "Review inbox", icon: "checklist", order: 120 },
+    { id: "jakedowns-media:main", title: "Media", icon: "photo", order: 125 },
     { id: "jakedowns-capabilities:main", title: "Capabilities", icon: "shield", order: 130 },
     { id: "jakedowns-nudges:main", title: "Nudges", icon: "status", order: 140 },
     { id: "jakedowns-macros:macros", title: "Macros", icon: "console", order: 150 },
