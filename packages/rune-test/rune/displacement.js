@@ -26,11 +26,10 @@ const PERTURBANCE = 0.03;
 // derive the per-rate wave and damping so the 75 px/s speed and wall-clock decay hold.
 const REFERENCE_RATE = 22.5;
 const REFERENCE_WAVE = 2.0;
-// The water runs on a fixed wall-clock step, independent of the panel's refresh rate. 60 Hz
-// keeps the frame budget (the solver dominates); 120 Hz is smoother and roughly doubles the
-// solver cost. Both keep the same wave speed and decay per second. The panel's Sim button
-// switches them.
-const MAX_SIM_STEPS = 4;
+// The solver is described in wall-clock units, not a step rate: the phase speed in cells per
+// second at the reference tuning, and the decay per second. Each tick derives wave and damping
+// from the real elapsed time, so 1:1 and 1:2 ticks move the surface at the same px/s.
+const WAVE_SPEED = SQRT(REFERENCE_WAVE) * REFERENCE_RATE; // cells/s
 // A backstop for the solver: real amplitudes are ~0.02 and a full charge is ~0.3, so this
 // never fires in normal use, but it stops any divergence from reaching Infinity/NaN.
 const MAX_FIELD = 4;
@@ -53,7 +52,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => Uint8Array} paint
  * @property {(mode: "ripples" | "food") => void} setInteraction
  * @property {(on: boolean) => void} setUnroll
- * @property {(hz: number) => void} setSimHz
+ * @property {(every: number) => void} setTickEvery
  * @property {(speed: number) => void} setFishSpeed
  * @property {(w: number, h: number) => void} setSize
  * @property {() => void} reset
@@ -189,15 +188,12 @@ function makeStage(width, height) {
     let read = new Float32Array(cells);
     let write = new Float32Array(cells);
     let active = false;
-    let accumulator = 0;
-    let simHz = 60;
-    let simStep = 1 / simHz;
-    let simDamping = Math.pow(0.995, 60 / simHz);
-    // Jury stability for the damped five-point stencil: wave < 1 + damping.
-    let simWave = MIN(
-        REFERENCE_WAVE * (REFERENCE_RATE / simHz) * (REFERENCE_RATE / simHz),
-        (1 + simDamping) * 0.95,
-    );
+    let pending = 0;
+    let tickCount = 0;
+    let tickEvery = 1;
+    // Per-tick coefficients, derived from the real elapsed time in step().
+    let simDamping = Math.pow(0.995, 1);
+    let simWave = (WAVE_SPEED / 60) * (WAVE_SPEED / 60);
     let holding = false;
     let dragging = false;
     let hold = 0;
@@ -484,19 +480,11 @@ function makeStage(width, height) {
         dragging = false;
     }
 
-    /** @param {number} hz */
-    function setSimHz(hz) {
-        const next = hz >= 120 ? 120 : 60;
-        if (next === simHz) {
-            return;
-        }
-        simHz = next;
-        simStep = 1 / simHz;
-        simDamping = Math.pow(0.995, 60 / simHz);
-        const raw = REFERENCE_WAVE * (REFERENCE_RATE / simHz) * (REFERENCE_RATE / simHz);
-        const limit = (1 + simDamping) * 0.95;
-        simWave = raw > limit ? limit : raw;
-        accumulator = 0;
+    /** @param {number} every 1 = every frame, 2 = every other frame */
+    function setTickEvery(every) {
+        tickEvery = every >= 2 ? 2 : 1;
+        tickCount = 0;
+        pending = 0;
     }
 
     /** @param {boolean} on */
@@ -521,7 +509,8 @@ function makeStage(width, height) {
         read.fill(0);
         write.fill(0);
         active = false;
-        accumulator = 0;
+        pending = 0;
+        tickCount = 0;
         holding = false;
         dragging = false;
         hold = 0;
@@ -630,33 +619,43 @@ function makeStage(width, height) {
     return {
         setInteraction,
         setUnroll,
-        setSimHz,
+        setTickEvery,
         setFishSpeed,
         setSize,
         reset,
 
         /**
-         * Wall-clock accumulation into fixed simulation steps. Rendering can run at any rate;
-         * the pond advances the same amount per second at 60, 240 or 1100 Hz.
+         * One solver tick from the real elapsed time. tickEvery 2 skips alternate frames and
+         * feeds the double dt, so the surface speed stays in px/s and the cost halves.
          * @param {number} dt
-         * @returns {boolean} whether a step ran, so the caller repaints
+         * @returns {boolean} whether a tick ran, so the caller repaints
          */
         step(dt) {
             if (!(dt > 0)) {
                 return false;
             }
-            accumulator += dt > 0.25 ? 0.25 : dt;
-            let ran = 0;
-            while (accumulator >= simStep && ran < MAX_SIM_STEPS) {
-                simulate(simStep);
-                accumulator -= simStep;
-                ran += 1;
+            pending += dt > 0.25 ? 0.25 : dt;
+            tickCount += 1;
+            if (tickEvery > 1 && tickCount % tickEvery !== 0) {
+                return false;
             }
-            if (ran >= MAX_SIM_STEPS) {
-                // A stalled host must not build an unbounded backlog.
-                accumulator = 0;
+            const h = pending;
+            pending = 0;
+            if (!(h > 0)) {
+                return false;
             }
-            return ran > 0;
+            const damp = Math.pow(0.995, 60 * h);
+            let wave = WAVE_SPEED * h;
+            wave = wave * wave;
+            // Jury stability for the damped five-point stencil: wave < 1 + damping.
+            const limit = (1 + damp) * 0.95;
+            if (wave > limit) {
+                wave = limit;
+            }
+            simDamping = damp;
+            simWave = wave;
+            simulate(h);
+            return true;
         },
 
         /** @param {number} nx @param {number} ny */
