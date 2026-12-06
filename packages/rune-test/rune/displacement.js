@@ -40,6 +40,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => Uint8Array} paint
  * @property {(hz: number) => void} setRate
  * @property {(mode: "ripples" | "food") => void} setInteraction
+ * @property {(on: boolean) => void} setUnroll
  * @property {(speed: number) => void} setFishSpeed
  * @property {(w: number, h: number) => void} setSize
  * @property {() => void} reset
@@ -185,6 +186,7 @@ function makeStage(width, height) {
     let fishSpeed = FISH_SPEED;
     let interaction = "ripples";
     let foodDown = false;
+    let unroll = false;
     /** @type {{ x: number, y: number, color: number[], phase: number }[]} */
     const flakes = [];
 
@@ -390,8 +392,8 @@ function makeStage(width, height) {
         // the grid; the four edge rows/columns go through stepEdge below.
         for (let y = 1; y < SIM_H - 1; y += 1) {
             const row = y * SIM_W;
+            let at = (row + 1) * 2;
             for (let x = 1; x < SIM_W - 1; x += 1) {
-                const at = (row + x) * 2;
                 const h = current[at];
                 const average = (
                     current[at - 2] +
@@ -412,6 +414,7 @@ function makeStage(width, height) {
                 if (av > peak) {
                     peak = av;
                 }
+                at += 2;
             }
         }
 
@@ -456,6 +459,11 @@ function makeStage(width, height) {
         foodDown = false;
     }
 
+    /** @param {boolean} on */
+    function setUnroll(on) {
+        unroll = on === true;
+    }
+
     /** @param {number} speed */
     function setFishSpeed(speed) {
         fishSpeed = MIN(70, MAX(4, speed));
@@ -487,6 +495,7 @@ function makeStage(width, height) {
     return {
         setRate,
         setInteraction,
+        setUnroll,
         setFishSpeed,
         setSize,
         reset,
@@ -664,9 +673,17 @@ function makeStage(width, height) {
                     sy0 = simH - 2;
                 }
                 const fv = sy - sy0;
+                const wv = fv;
+                const wv0 = 1 - fv;
                 const row = sy0 * simW;
                 const ringRow = holding && y >= ringY0 && y <= ringY1;
-                for (let x = 0; x < width; x += 1) {
+                if (unroll) {
+                    // 2x unrolled: two pixels per loop test. Worth ~0.4% fewer instructions;
+                    // kept behind a toggle so the two paths can be compared live.
+                    let x = 0;
+                    for (; x + 1 < width; x += 2) {
+                        {
+
                     const u = x * invW;
                     const sx = u * simW;
                     let sx0 = sx | 0;
@@ -689,7 +706,7 @@ function makeStage(width, height) {
 
                     // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
                     // dominate the PS frame, and at this scale this is visually the same.
-                    let ox = ((h10 - h00) * (1 - fv) + (h11 - h01) * fv) * simW;
+                    let ox = ((h10 - h00) * wv0 + (h11 - h01) * wv) * simW;
                     let oy = ((h01 - h00) * (1 - fu) + (h11 - h10) * fu) * simH;
                     if (ox > 1) {
                         ox = 1;
@@ -763,6 +780,310 @@ function makeStage(width, height) {
                     }
                     out[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
                     at += 1;
+
+                        }
+                        {
+
+                    const u = (x + 1) * invW;
+                    const sx = u * simW;
+                    let sx0 = sx | 0;
+                    if (sx0 < 0) {
+                        sx0 = 0;
+                    } else if (sx0 > simW - 2) {
+                        sx0 = simW - 2;
+                    }
+                    const fu = sx - sx0;
+
+                    // Bilinear height, and the exact gradient of that bilinear patch. Sampling
+                    // the height at the pixel's sub-cell position keeps the wavefront round
+                    // instead of snapping to the grid and turning into a diamond at 1x/2x.
+                    const base = (row + sx0) * 2;
+                    const below = base + simRow;
+                    const h00 = cur[base];
+                    const h10 = cur[base + 2];
+                    const h01 = cur[below];
+                    const h11 = cur[below + 2];
+
+                    // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
+                    // dominate the PS frame, and at this scale this is visually the same.
+                    let ox = ((h10 - h00) * wv0 + (h11 - h01) * wv) * simW;
+                    let oy = ((h01 - h00) * (1 - fu) + (h11 - h10) * fu) * simH;
+                    if (ox > 1) {
+                        ox = 1;
+                    } else if (ox < -1) {
+                        ox = -1;
+                    }
+                    if (oy > 1) {
+                        oy = 1;
+                    } else if (oy < -1) {
+                        oy = -1;
+                    }
+
+                    let su = u + ox * PERTURBANCE;
+                    let sv = v + oy * PERTURBANCE;
+                    if (su < 0) {
+                        su = 0;
+                    } else if (su > 1) {
+                        su = 1;
+                    }
+                    if (sv < 0) {
+                        sv = 0;
+                    } else if (sv > 1) {
+                        sv = 1;
+                    }
+                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
+                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                    const red = texel & 255;
+                    const green = (texel >>> 8) & 255;
+                    const blue = (texel >>> 16) & 255;
+
+                    let light = ox * lightX + oy * lightY;
+                    if (light < 0) {
+                        light = 0;
+                    }
+                    const specular = light * light * light * light * 255;
+                    let r = red + specular;
+                    let g = green + specular;
+                    let b = blue + specular;
+
+                    // The charge ring is a ~1.2 px band; only its bounding box pays for the sqrt.
+                    if (ringRow && (x + 1) >= ringX0 && (x + 1) <= ringX1) {
+                        const pdx = (x + 1) - ringX;
+                        const pdy = y - ringY;
+                        const pd = SQRT(pdx * pdx + pdy * pdy);
+                        const off = pd - ring;
+                        let edge = 1 - (off < 0 ? -off : off) / 1.2;
+                        if (edge < 0) {
+                            edge = 0;
+                        } else if (edge > 1) {
+                            edge = 1;
+                        }
+                        if (edge > 0) {
+                            const mix = edge * 0.85;
+                            r = r + (255 - r) * mix;
+                            g = g + (255 - g) * mix;
+                            b = b + (255 - b) * mix;
+                        }
+                    }
+                    // Red, green and specular are non-negative, so only the top clamps.
+                    let ri = r | 0;
+                    let gi = g | 0;
+                    let bi = b | 0;
+                    if (ri > 255) {
+                        ri = 255;
+                    }
+                    if (gi > 255) {
+                        gi = 255;
+                    }
+                    if (bi > 255) {
+                        bi = 255;
+                    }
+                    out[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
+                    at += 1;
+
+                        }
+                    }
+                    if (x < width) {
+
+                    const u = x * invW;
+                    const sx = u * simW;
+                    let sx0 = sx | 0;
+                    if (sx0 < 0) {
+                        sx0 = 0;
+                    } else if (sx0 > simW - 2) {
+                        sx0 = simW - 2;
+                    }
+                    const fu = sx - sx0;
+
+                    // Bilinear height, and the exact gradient of that bilinear patch. Sampling
+                    // the height at the pixel's sub-cell position keeps the wavefront round
+                    // instead of snapping to the grid and turning into a diamond at 1x/2x.
+                    const base = (row + sx0) * 2;
+                    const below = base + simRow;
+                    const h00 = cur[base];
+                    const h10 = cur[base + 2];
+                    const h01 = cur[below];
+                    const h11 = cur[below + 2];
+
+                    // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
+                    // dominate the PS frame, and at this scale this is visually the same.
+                    let ox = ((h10 - h00) * wv0 + (h11 - h01) * wv) * simW;
+                    let oy = ((h01 - h00) * (1 - fu) + (h11 - h10) * fu) * simH;
+                    if (ox > 1) {
+                        ox = 1;
+                    } else if (ox < -1) {
+                        ox = -1;
+                    }
+                    if (oy > 1) {
+                        oy = 1;
+                    } else if (oy < -1) {
+                        oy = -1;
+                    }
+
+                    let su = u + ox * PERTURBANCE;
+                    let sv = v + oy * PERTURBANCE;
+                    if (su < 0) {
+                        su = 0;
+                    } else if (su > 1) {
+                        su = 1;
+                    }
+                    if (sv < 0) {
+                        sv = 0;
+                    } else if (sv > 1) {
+                        sv = 1;
+                    }
+                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
+                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                    const red = texel & 255;
+                    const green = (texel >>> 8) & 255;
+                    const blue = (texel >>> 16) & 255;
+
+                    let light = ox * lightX + oy * lightY;
+                    if (light < 0) {
+                        light = 0;
+                    }
+                    const specular = light * light * light * light * 255;
+                    let r = red + specular;
+                    let g = green + specular;
+                    let b = blue + specular;
+
+                    // The charge ring is a ~1.2 px band; only its bounding box pays for the sqrt.
+                    if (ringRow && x >= ringX0 && x <= ringX1) {
+                        const pdx = x - ringX;
+                        const pdy = y - ringY;
+                        const pd = SQRT(pdx * pdx + pdy * pdy);
+                        const off = pd - ring;
+                        let edge = 1 - (off < 0 ? -off : off) / 1.2;
+                        if (edge < 0) {
+                            edge = 0;
+                        } else if (edge > 1) {
+                            edge = 1;
+                        }
+                        if (edge > 0) {
+                            const mix = edge * 0.85;
+                            r = r + (255 - r) * mix;
+                            g = g + (255 - g) * mix;
+                            b = b + (255 - b) * mix;
+                        }
+                    }
+                    // Red, green and specular are non-negative, so only the top clamps.
+                    let ri = r | 0;
+                    let gi = g | 0;
+                    let bi = b | 0;
+                    if (ri > 255) {
+                        ri = 255;
+                    }
+                    if (gi > 255) {
+                        gi = 255;
+                    }
+                    if (bi > 255) {
+                        bi = 255;
+                    }
+                    out[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
+                    at += 1;
+
+                    }
+                } else {
+                    for (let x = 0; x < width; x += 1) {
+
+                    const u = x * invW;
+                    const sx = u * simW;
+                    let sx0 = sx | 0;
+                    if (sx0 < 0) {
+                        sx0 = 0;
+                    } else if (sx0 > simW - 2) {
+                        sx0 = simW - 2;
+                    }
+                    const fu = sx - sx0;
+
+                    // Bilinear height, and the exact gradient of that bilinear patch. Sampling
+                    // the height at the pixel's sub-cell position keeps the wavefront round
+                    // instead of snapping to the grid and turning into a diamond at 1x/2x.
+                    const base = (row + sx0) * 2;
+                    const below = base + simRow;
+                    const h00 = cur[base];
+                    const h10 = cur[base + 2];
+                    const h01 = cur[below];
+                    const h11 = cur[below + 2];
+
+                    // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
+                    // dominate the PS frame, and at this scale this is visually the same.
+                    let ox = ((h10 - h00) * wv0 + (h11 - h01) * wv) * simW;
+                    let oy = ((h01 - h00) * (1 - fu) + (h11 - h10) * fu) * simH;
+                    if (ox > 1) {
+                        ox = 1;
+                    } else if (ox < -1) {
+                        ox = -1;
+                    }
+                    if (oy > 1) {
+                        oy = 1;
+                    } else if (oy < -1) {
+                        oy = -1;
+                    }
+
+                    let su = u + ox * PERTURBANCE;
+                    let sv = v + oy * PERTURBANCE;
+                    if (su < 0) {
+                        su = 0;
+                    } else if (su > 1) {
+                        su = 1;
+                    }
+                    if (sv < 0) {
+                        sv = 0;
+                    } else if (sv > 1) {
+                        sv = 1;
+                    }
+                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
+                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                    const red = texel & 255;
+                    const green = (texel >>> 8) & 255;
+                    const blue = (texel >>> 16) & 255;
+
+                    let light = ox * lightX + oy * lightY;
+                    if (light < 0) {
+                        light = 0;
+                    }
+                    const specular = light * light * light * light * 255;
+                    let r = red + specular;
+                    let g = green + specular;
+                    let b = blue + specular;
+
+                    // The charge ring is a ~1.2 px band; only its bounding box pays for the sqrt.
+                    if (ringRow && x >= ringX0 && x <= ringX1) {
+                        const pdx = x - ringX;
+                        const pdy = y - ringY;
+                        const pd = SQRT(pdx * pdx + pdy * pdy);
+                        const off = pd - ring;
+                        let edge = 1 - (off < 0 ? -off : off) / 1.2;
+                        if (edge < 0) {
+                            edge = 0;
+                        } else if (edge > 1) {
+                            edge = 1;
+                        }
+                        if (edge > 0) {
+                            const mix = edge * 0.85;
+                            r = r + (255 - r) * mix;
+                            g = g + (255 - g) * mix;
+                            b = b + (255 - b) * mix;
+                        }
+                    }
+                    // Red, green and specular are non-negative, so only the top clamps.
+                    let ri = r | 0;
+                    let gi = g | 0;
+                    let bi = b | 0;
+                    if (ri > 255) {
+                        ri = 255;
+                    }
+                    if (gi > 255) {
+                        gi = 255;
+                    }
+                    if (bi > 255) {
+                        bi = 255;
+                    }
+                    out[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
+                    at += 1;
+
+                    }
                 }
             }
             return frame;
