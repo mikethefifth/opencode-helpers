@@ -26,6 +26,22 @@ const PERTURBANCE = 0.03;
 // derive the per-rate wave and damping so the 75 px/s speed and wall-clock decay hold.
 const REFERENCE_RATE = 22.5;
 const REFERENCE_WAVE = 2.0;
+// The water runs on a fixed wall-clock step, independent of the panel's refresh rate. The
+// solver is the frame's dominant cost (one step is several times the paint), so 60 Hz keeps
+// the frame budget while rendering can run at 120, 240, 1100 Hz or anything else.
+const SIM_HZ = 60;
+const SIM_STEP = 1 / SIM_HZ;
+const SIM_DAMPING = Math.pow(0.995, 60 / SIM_HZ);
+// Jury stability for the damped five-point stencil: wave < 1 + damping.
+const SIM_WAVE = MIN(
+    REFERENCE_WAVE * (REFERENCE_RATE / SIM_HZ) * (REFERENCE_RATE / SIM_HZ),
+    (1 + SIM_DAMPING) * 0.95,
+);
+// At most this many catch-up steps per call; beyond that the host is too far behind.
+const MAX_SIM_STEPS = 4;
+// A backstop for the solver: real amplitudes are ~0.02 and a full charge is ~0.3, so this
+// never fires in normal use, but it stops any divergence from reaching Infinity/NaN.
+const MAX_FIELD = 4;
 const MAX_HOLD = 2.0;
 const CHARGE_STRENGTH = 1.4;
 const CHARGE_RADIUS = 0.45;
@@ -43,7 +59,6 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @typedef {Object} Stage
  * @property {(dt: number) => boolean} step
  * @property {() => Uint8Array} paint
- * @property {(hz: number) => void} setRate
  * @property {(mode: "ripples" | "food") => void} setInteraction
  * @property {(on: boolean) => void} setUnroll
  * @property {(speed: number) => void} setFishSpeed
@@ -145,7 +160,17 @@ function stepEdge(current, next, x, y, wave, damping, peak) {
     ) * 0.25;
     let velocity = current[at + 1] + (average - h) * wave;
     velocity *= damping;
-    const heightNow = h + velocity;
+    if (velocity > MAX_FIELD) {
+        velocity = MAX_FIELD;
+    } else if (velocity < -MAX_FIELD) {
+        velocity = -MAX_FIELD;
+    }
+    let heightNow = h + velocity;
+    if (heightNow > MAX_FIELD) {
+        heightNow = MAX_FIELD;
+    } else if (heightNow < -MAX_FIELD) {
+        heightNow = -MAX_FIELD;
+    }
     next[at] = heightNow;
     next[at + 1] = velocity;
     const ah = heightNow < 0 ? -heightNow : heightNow;
@@ -172,11 +197,6 @@ function makeStage(width, height) {
     let write = new Float32Array(cells);
     let active = false;
     let accumulator = 0;
-    // Derived from the panel's FPS mode by setRate().
-    let rate = 60;
-    let step = 1 / rate;
-    let damping = Math.pow(0.995, 60 / rate);
-    let wave = REFERENCE_WAVE * (REFERENCE_RATE / rate) * (REFERENCE_RATE / rate);
     let holding = false;
     let dragging = false;
     let hold = 0;
@@ -352,7 +372,6 @@ function makeStage(width, height) {
             }
         }
         active = true;
-        accumulator = 0;
     }
 
     /** @param {number} nx @param {number} ny @param {number} [count] */
@@ -391,8 +410,8 @@ function makeStage(width, height) {
         let peak = 0;
         const current = read;
         const next = write;
-        const waveNow = wave;
-        const dampNow = damping;
+        const waveNow = SIM_WAVE;
+        const dampNow = SIM_DAMPING;
         const simRow = SIM_W * 2;
 
         // Interior: every neighbour exists, so no boundary tests run. This is nearly all of
@@ -410,7 +429,17 @@ function makeStage(width, height) {
                 ) * 0.25;
                 let velocity = current[at + 1] + (average - h) * waveNow;
                 velocity *= dampNow;
-                const heightNow = h + velocity;
+                if (velocity > MAX_FIELD) {
+                    velocity = MAX_FIELD;
+                } else if (velocity < -MAX_FIELD) {
+                    velocity = -MAX_FIELD;
+                }
+                let heightNow = h + velocity;
+                if (heightNow > MAX_FIELD) {
+                    heightNow = MAX_FIELD;
+                } else if (heightNow < -MAX_FIELD) {
+                    heightNow = -MAX_FIELD;
+                }
                 next[at] = heightNow;
                 next[at + 1] = velocity;
                 const ah = heightNow < 0 ? -heightNow : heightNow;
@@ -441,19 +470,6 @@ function makeStage(width, height) {
             read.fill(0);
             write.fill(0);
         }
-    }
-
-    /** @param {number} hz */
-    function setRate(hz) {
-        const next = MAX(1, Math.round(hz));
-        if (next === rate) {
-            return;
-        }
-        rate = next;
-        step = 1 / rate;
-        damping = Math.pow(0.995, 60 / rate);
-        wave = REFERENCE_WAVE * (REFERENCE_RATE / rate) * (REFERENCE_RATE / rate);
-        accumulator = 0;
     }
 
     /** @param {"ripples" | "food"} mode */
@@ -502,114 +518,128 @@ function makeStage(width, height) {
         fishAngle = 0;
     }
 
+    /** One fixed simulation step: koi, wake, charge, water. @param {number} dt */
+    function simulate(dt) {
+        fishT += dt;
+        const wanderX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(fishT * 0.55);
+        const wanderY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(fishT * 0.9 + 1.2);
+        let targetX = wanderX;
+        let targetY = wanderY;
+        let targetFlake = -1;
+        if (flakes.length > 0) {
+            let best = Infinity;
+            for (let i = 0; i < flakes.length; i += 1) {
+                const fdx = flakes[i].x - fishX;
+                const fdy = flakes[i].y - fishY;
+                const f2 = fdx * fdx + fdy * fdy;
+                if (f2 < best) {
+                    best = f2;
+                    targetX = flakes[i].x;
+                    targetY = flakes[i].y;
+                    targetFlake = i;
+                }
+            }
+        }
+        const desired = Math.atan2(targetY - fishY, targetX - fishX);
+        let turn = desired - fishAngle;
+        while (turn > Math.PI) {
+            turn -= Math.PI * 2;
+        }
+        while (turn < -Math.PI) {
+            turn += Math.PI * 2;
+        }
+        const maxTurn = FISH_TURN * dt;
+        if (turn > maxTurn) {
+            turn = maxTurn;
+        } else if (turn < -maxTurn) {
+            turn = -maxTurn;
+        }
+        fishAngle += turn;
+        const fishStep = fishSpeed * dt;
+        fishX += Math.cos(fishAngle) * fishStep;
+        fishY += Math.sin(fishAngle) * fishStep;
+        if (fishX < 4) {
+            fishX = 4;
+        } else if (fishX > TEX_W - 4) {
+            fishX = TEX_W - 4;
+        }
+        if (fishY < 4) {
+            fishY = 4;
+        } else if (fishY > TEX_H - 4) {
+            fishY = TEX_H - 4;
+        }
+        if (targetFlake >= 0) {
+            const flake = flakes[targetFlake];
+            const mouthX = fishX + Math.cos(fishAngle) * 6;
+            const mouthY = fishY + Math.sin(fishAngle) * 6;
+            const mdx = flake.x - mouthX;
+            const mdy = flake.y - mouthY;
+            if (mdx * mdx + mdy * mdy < 9) {
+                flakes.splice(targetFlake, 1);
+                drop(flake.x / TEX_W, flake.y / TEX_H, 0.03, 2.5);
+            }
+        }
+
+        // The body and tail push the surface as it swims. The tail pulse follows the beat,
+        // and it is offset sideways with the fin so the wake curls behind the fish.
+        wakeDist += fishStep;
+        if (wakeDist >= WAKE_SPACING) {
+            wakeDist -= WAKE_SPACING;
+            const cosA = Math.cos(fishAngle);
+            const sinA = Math.sin(fishAngle);
+            const beat = Math.sin(fishT * 9);
+            const tailLy = -beat * 1.6;
+            drop(
+                (fishX - cosA * 1.5) / SIM_W,
+                (fishY - sinA * 1.5) / SIM_H,
+                WAKE_BACK,
+                2.0,
+            );
+            drop(
+                (fishX - cosA * 11 - tailLy * sinA) / SIM_W,
+                (fishY - sinA * 11 + tailLy * cosA) / SIM_H,
+                WAKE_TAIL + (beat < 0 ? -beat : beat) * 0.006,
+                2.4,
+            );
+        }
+        if (holding) {
+            hold = MIN(MAX_HOLD, hold + dt);
+        }
+
+        if (active) {
+            update();
+        }
+    }
+
     return {
-        setRate,
         setInteraction,
         setUnroll,
         setFishSpeed,
         setSize,
         reset,
 
-        /** @param {number} dt @returns {boolean} */
+        /**
+         * Wall-clock accumulation into fixed simulation steps. Rendering can run at any rate;
+         * the pond advances the same amount per second at 60, 240 or 1100 Hz.
+         * @param {number} dt
+         * @returns {boolean} whether a step ran, so the caller repaints
+         */
         step(dt) {
-            fishT += dt;
-            const wanderX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(fishT * 0.55);
-            const wanderY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(fishT * 0.9 + 1.2);
-            let targetX = wanderX;
-            let targetY = wanderY;
-            let targetFlake = -1;
-            if (flakes.length > 0) {
-                let best = Infinity;
-                for (let i = 0; i < flakes.length; i += 1) {
-                    const fdx = flakes[i].x - fishX;
-                    const fdy = flakes[i].y - fishY;
-                    const f2 = fdx * fdx + fdy * fdy;
-                    if (f2 < best) {
-                        best = f2;
-                        targetX = flakes[i].x;
-                        targetY = flakes[i].y;
-                        targetFlake = i;
-                    }
-                }
+            if (!(dt > 0)) {
+                return false;
             }
-            const desired = Math.atan2(targetY - fishY, targetX - fishX);
-            let turn = desired - fishAngle;
-            while (turn > Math.PI) {
-                turn -= Math.PI * 2;
+            accumulator += dt > 0.25 ? 0.25 : dt;
+            let ran = 0;
+            while (accumulator >= SIM_STEP && ran < MAX_SIM_STEPS) {
+                simulate(SIM_STEP);
+                accumulator -= SIM_STEP;
+                ran += 1;
             }
-            while (turn < -Math.PI) {
-                turn += Math.PI * 2;
+            if (ran >= MAX_SIM_STEPS) {
+                // A stalled host must not build an unbounded backlog.
+                accumulator = 0;
             }
-            const maxTurn = FISH_TURN * dt;
-            if (turn > maxTurn) {
-                turn = maxTurn;
-            } else if (turn < -maxTurn) {
-                turn = -maxTurn;
-            }
-            fishAngle += turn;
-            const fishStep = fishSpeed * dt;
-            fishX += Math.cos(fishAngle) * fishStep;
-            fishY += Math.sin(fishAngle) * fishStep;
-            if (fishX < 4) {
-                fishX = 4;
-            } else if (fishX > TEX_W - 4) {
-                fishX = TEX_W - 4;
-            }
-            if (fishY < 4) {
-                fishY = 4;
-            } else if (fishY > TEX_H - 4) {
-                fishY = TEX_H - 4;
-            }
-            if (targetFlake >= 0) {
-                const flake = flakes[targetFlake];
-                const mouthX = fishX + Math.cos(fishAngle) * 6;
-                const mouthY = fishY + Math.sin(fishAngle) * 6;
-                const mdx = flake.x - mouthX;
-                const mdy = flake.y - mouthY;
-                if (mdx * mdx + mdy * mdy < 9) {
-                    flakes.splice(targetFlake, 1);
-                    drop(flake.x / TEX_W, flake.y / TEX_H, 0.03, 2.5);
-                }
-            }
-
-            // The body and tail push the surface as it swims. The tail pulse follows the beat,
-            // and it is offset sideways with the fin so the wake curls behind the fish.
-            wakeDist += fishStep;
-            if (wakeDist >= WAKE_SPACING) {
-                wakeDist -= WAKE_SPACING;
-                const cosA = Math.cos(fishAngle);
-                const sinA = Math.sin(fishAngle);
-                const beat = Math.sin(fishT * 9);
-                const tailLy = -beat * 1.6;
-                drop(
-                    (fishX - cosA * 1.5) / SIM_W,
-                    (fishY - sinA * 1.5) / SIM_H,
-                    WAKE_BACK,
-                    2.0,
-                );
-                drop(
-                    (fishX - cosA * 11 - tailLy * sinA) / SIM_W,
-                    (fishY - sinA * 11 + tailLy * cosA) / SIM_H,
-                    WAKE_TAIL + (beat < 0 ? -beat : beat) * 0.006,
-                    2.4,
-                );
-            }
-            if (holding) {
-                hold = MIN(MAX_HOLD, hold + dt);
-            }
-            if (!active) {
-                // The koi keeps swimming even when the water is calm.
-                return true;
-            }
-            accumulator += MIN(dt, 0.1);
-            let updates = 0;
-            while (accumulator >= step && updates < 2) {
-                update();
-                accumulator -= step;
-                updates += 1;
-            }
-            // Paint the last clearing update too, so the texture settles flat.
-            return holding || updates > 0 || active;
+            return ran > 0;
         },
 
         /** @param {number} nx @param {number} ny */
@@ -703,6 +733,9 @@ function makeStage(width, height) {
             const simH = SIM_H;
             const texW = TEX_W;
             const simRow = simW * 2;
+            // Bilinear sampling only where the texture is magnified; at .25x/.5x the
+            // surface upscale hides the blockiness and nearest sampling is much cheaper.
+            const smooth = width > simW;
             // Repaint the texture with the koi before sampling it through the water.
             source.set(TEXTURE);
             drawFlakes(source, fishT);
@@ -776,11 +809,35 @@ function makeStage(width, height) {
                     } else if (sv > 1) {
                         sv = 1;
                     }
-                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
-                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
-                    const red = texel & 255;
-                    const green = (texel >>> 8) & 255;
-                    const blue = (texel >>> 16) & 255;
+                    let red;
+                    let green;
+                    let blue;
+                    if (smooth) {
+                        const tx = su * texMaxX;
+                        const ty = sv * texMaxY;
+                        const ix = tx | 0;
+                        const iy = ty | 0;
+                        const ix1 = ix < texMaxX ? ix + 1 : ix;
+                        const iy1 = iy < texMaxY ? iy + 1 : iy;
+                        const fx = tx - ix;
+                        const fy = ty - iy;
+                        const t00 = src[iy * texW + ix];
+                        const t10 = src[iy * texW + ix1];
+                        const t01 = src[iy1 * texW + ix];
+                        const t11 = src[iy1 * texW + ix1];
+                        const w00 = (1 - fx) * (1 - fy);
+                        const w10 = fx * (1 - fy);
+                        const w01 = (1 - fx) * fy;
+                        const w11 = fx * fy;
+                        red = (t00 & 255) * w00 + (t10 & 255) * w10 + (t01 & 255) * w01 + (t11 & 255) * w11;
+                        green = ((t00 >>> 8) & 255) * w00 + ((t10 >>> 8) & 255) * w10 + ((t01 >>> 8) & 255) * w01 + ((t11 >>> 8) & 255) * w11;
+                        blue = ((t00 >>> 16) & 255) * w00 + ((t10 >>> 16) & 255) * w10 + ((t01 >>> 16) & 255) * w01 + ((t11 >>> 16) & 255) * w11;
+                    } else {
+                        const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                        red = texel & 255;
+                        green = (texel >>> 8) & 255;
+                        blue = (texel >>> 16) & 255;
+                    }
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
@@ -876,11 +933,35 @@ function makeStage(width, height) {
                     } else if (sv > 1) {
                         sv = 1;
                     }
-                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
-                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
-                    const red = texel & 255;
-                    const green = (texel >>> 8) & 255;
-                    const blue = (texel >>> 16) & 255;
+                    let red;
+                    let green;
+                    let blue;
+                    if (smooth) {
+                        const tx = su * texMaxX;
+                        const ty = sv * texMaxY;
+                        const ix = tx | 0;
+                        const iy = ty | 0;
+                        const ix1 = ix < texMaxX ? ix + 1 : ix;
+                        const iy1 = iy < texMaxY ? iy + 1 : iy;
+                        const fx = tx - ix;
+                        const fy = ty - iy;
+                        const t00 = src[iy * texW + ix];
+                        const t10 = src[iy * texW + ix1];
+                        const t01 = src[iy1 * texW + ix];
+                        const t11 = src[iy1 * texW + ix1];
+                        const w00 = (1 - fx) * (1 - fy);
+                        const w10 = fx * (1 - fy);
+                        const w01 = (1 - fx) * fy;
+                        const w11 = fx * fy;
+                        red = (t00 & 255) * w00 + (t10 & 255) * w10 + (t01 & 255) * w01 + (t11 & 255) * w11;
+                        green = ((t00 >>> 8) & 255) * w00 + ((t10 >>> 8) & 255) * w10 + ((t01 >>> 8) & 255) * w01 + ((t11 >>> 8) & 255) * w11;
+                        blue = ((t00 >>> 16) & 255) * w00 + ((t10 >>> 16) & 255) * w10 + ((t01 >>> 16) & 255) * w01 + ((t11 >>> 16) & 255) * w11;
+                    } else {
+                        const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                        red = texel & 255;
+                        green = (texel >>> 8) & 255;
+                        blue = (texel >>> 16) & 255;
+                    }
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
@@ -977,11 +1058,35 @@ function makeStage(width, height) {
                     } else if (sv > 1) {
                         sv = 1;
                     }
-                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
-                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
-                    const red = texel & 255;
-                    const green = (texel >>> 8) & 255;
-                    const blue = (texel >>> 16) & 255;
+                    let red;
+                    let green;
+                    let blue;
+                    if (smooth) {
+                        const tx = su * texMaxX;
+                        const ty = sv * texMaxY;
+                        const ix = tx | 0;
+                        const iy = ty | 0;
+                        const ix1 = ix < texMaxX ? ix + 1 : ix;
+                        const iy1 = iy < texMaxY ? iy + 1 : iy;
+                        const fx = tx - ix;
+                        const fy = ty - iy;
+                        const t00 = src[iy * texW + ix];
+                        const t10 = src[iy * texW + ix1];
+                        const t01 = src[iy1 * texW + ix];
+                        const t11 = src[iy1 * texW + ix1];
+                        const w00 = (1 - fx) * (1 - fy);
+                        const w10 = fx * (1 - fy);
+                        const w01 = (1 - fx) * fy;
+                        const w11 = fx * fy;
+                        red = (t00 & 255) * w00 + (t10 & 255) * w10 + (t01 & 255) * w01 + (t11 & 255) * w11;
+                        green = ((t00 >>> 8) & 255) * w00 + ((t10 >>> 8) & 255) * w10 + ((t01 >>> 8) & 255) * w01 + ((t11 >>> 8) & 255) * w11;
+                        blue = ((t00 >>> 16) & 255) * w00 + ((t10 >>> 16) & 255) * w10 + ((t01 >>> 16) & 255) * w01 + ((t11 >>> 16) & 255) * w11;
+                    } else {
+                        const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                        red = texel & 255;
+                        green = (texel >>> 8) & 255;
+                        blue = (texel >>> 16) & 255;
+                    }
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
@@ -1078,11 +1183,35 @@ function makeStage(width, height) {
                     } else if (sv > 1) {
                         sv = 1;
                     }
-                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
-                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
-                    const red = texel & 255;
-                    const green = (texel >>> 8) & 255;
-                    const blue = (texel >>> 16) & 255;
+                    let red;
+                    let green;
+                    let blue;
+                    if (smooth) {
+                        const tx = su * texMaxX;
+                        const ty = sv * texMaxY;
+                        const ix = tx | 0;
+                        const iy = ty | 0;
+                        const ix1 = ix < texMaxX ? ix + 1 : ix;
+                        const iy1 = iy < texMaxY ? iy + 1 : iy;
+                        const fx = tx - ix;
+                        const fy = ty - iy;
+                        const t00 = src[iy * texW + ix];
+                        const t10 = src[iy * texW + ix1];
+                        const t01 = src[iy1 * texW + ix];
+                        const t11 = src[iy1 * texW + ix1];
+                        const w00 = (1 - fx) * (1 - fy);
+                        const w10 = fx * (1 - fy);
+                        const w01 = (1 - fx) * fy;
+                        const w11 = fx * fy;
+                        red = (t00 & 255) * w00 + (t10 & 255) * w10 + (t01 & 255) * w01 + (t11 & 255) * w11;
+                        green = ((t00 >>> 8) & 255) * w00 + ((t10 >>> 8) & 255) * w10 + ((t01 >>> 8) & 255) * w01 + ((t11 >>> 8) & 255) * w11;
+                        blue = ((t00 >>> 16) & 255) * w00 + ((t10 >>> 16) & 255) * w10 + ((t01 >>> 16) & 255) * w01 + ((t11 >>> 16) & 255) * w11;
+                    } else {
+                        const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
+                        red = texel & 255;
+                        green = (texel >>> 8) & 255;
+                        blue = (texel >>> 16) & 255;
+                    }
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
