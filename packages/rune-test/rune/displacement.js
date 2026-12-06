@@ -31,6 +31,11 @@ const CHARGE_STRENGTH = 1.4;
 const CHARGE_RADIUS = 0.45;
 const FISH_SPEED = 26; // texture px/s
 const FISH_TURN = 4.0; // rad/s
+// The koi's wake: one pulse from the back and one from the tail every WAKE_SPACING px of
+// travel, so a slow fish leaves a tight wake and a fast one a longer trail.
+const WAKE_SPACING = 8;
+const WAKE_BACK = 0.007;
+const WAKE_TAIL = 0.017;
 const MAX_FLAKES = 14;
 const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180, 240]];
 
@@ -173,6 +178,7 @@ function makeStage(width, height) {
     let damping = Math.pow(0.995, 60 / rate);
     let wave = REFERENCE_WAVE * (REFERENCE_RATE / rate) * (REFERENCE_RATE / rate);
     let holding = false;
+    let dragging = false;
     let hold = 0;
     let lastNx = 0.5;
     let lastNy = 0.5;
@@ -184,6 +190,7 @@ function makeStage(width, height) {
     let fishY = TEX_H / 2;
     let fishAngle = 0;
     let fishSpeed = FISH_SPEED;
+    let wakeDist = 0;
     let interaction = "ripples";
     let foodDown = false;
     let unroll = false;
@@ -457,6 +464,7 @@ function makeStage(width, height) {
             hold = 0;
         }
         foodDown = false;
+        dragging = false;
     }
 
     /** @param {boolean} on */
@@ -483,10 +491,12 @@ function makeStage(width, height) {
         active = false;
         accumulator = 0;
         holding = false;
+        dragging = false;
         hold = 0;
         foodDown = false;
         flakes.length = 0;
         fishT = 0;
+        wakeDist = 0;
         fishX = TEX_W / 2;
         fishY = TEX_H / 2;
         fishAngle = 0;
@@ -561,6 +571,29 @@ function makeStage(width, height) {
                     drop(flake.x / TEX_W, flake.y / TEX_H, 0.03, 2.5);
                 }
             }
+
+            // The body and tail push the surface as it swims. The tail pulse follows the beat,
+            // and it is offset sideways with the fin so the wake curls behind the fish.
+            wakeDist += fishStep;
+            if (wakeDist >= WAKE_SPACING) {
+                wakeDist -= WAKE_SPACING;
+                const cosA = Math.cos(fishAngle);
+                const sinA = Math.sin(fishAngle);
+                const beat = Math.sin(fishT * 9);
+                const tailLy = -beat * 1.6;
+                drop(
+                    (fishX - cosA * 1.5) / SIM_W,
+                    (fishY - sinA * 1.5) / SIM_H,
+                    WAKE_BACK,
+                    2.0,
+                );
+                drop(
+                    (fishX - cosA * 11 - tailLy * sinA) / SIM_W,
+                    (fishY - sinA * 11 + tailLy * cosA) / SIM_H,
+                    WAKE_TAIL + (beat < 0 ? -beat : beat) * 0.006,
+                    2.4,
+                );
+            }
             if (holding) {
                 hold = MIN(MAX_HOLD, hold + dt);
             }
@@ -589,6 +622,7 @@ function makeStage(width, height) {
                 return;
             }
             holding = true;
+            dragging = false;
             hold = 0;
         },
 
@@ -606,10 +640,17 @@ function makeStage(width, height) {
                 lastNy = ny;
                 return;
             }
-            if (holding) {
+            if (holding || dragging) {
                 const mdx = (nx - lastNx) * SIM_W;
                 const mdy = (ny - lastNy) * SIM_H;
                 if (mdx * mdx + mdy * mdy > 4) {
+                    if (holding) {
+                        // A drag is a stroke, not a charge: drop the held energy and leave a
+                        // trail of impulses along the path instead of one stone on release.
+                        holding = false;
+                        hold = 0;
+                        dragging = true;
+                    }
                     drop(nx, ny, DROP_STRENGTH * 0.1, DROP_RADIUS * 0.4);
                 }
             }
@@ -620,6 +661,10 @@ function makeStage(width, height) {
         pointerUp() {
             if (interaction === "food") {
                 foodDown = false;
+                return;
+            }
+            if (dragging) {
+                dragging = false;
                 return;
             }
             if (!holding) {
