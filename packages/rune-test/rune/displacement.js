@@ -10,7 +10,6 @@ const SQRT = Math.sqrt;
 const FLOOR = Math.floor;
 const MIN = Math.min;
 const MAX = Math.max;
-const ABS = Math.abs;
 const PI = Math.PI;
 
 // 128x80 over a 160x100 output keeps the reference's 1.25 screen-px-per-cell speed at
@@ -49,39 +48,41 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => void} pointerUp
  */
 
+/** Decode lookup: base64 character code -> 6-bit value. */
+const BASE64 = (() => {
+    const table = new Uint8Array(128);
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (let i = 0; i < 64; i += 1) {
+        table[chars.charCodeAt(i)] = i;
+    }
+    return table;
+})();
+
 /**
  * Base64 to bytes: the cached texture is a JS string so the plugin needs no filesystem.
+ * Four characters become three bytes through a 128-entry lookup, so the loop runs a
+ * quarter as often as the per-character decoder did.
  * @param {string} text
  * @returns {Uint8Array}
  */
 function decode(text) {
-    const out = new Uint8Array((text.length * 3) >> 2);
+    const len = text.length - (text.length % 4);
+    const out = new Uint8Array((len * 3) >> 2);
+    const table = BASE64;
     let at = 0;
-    let buffer = 0;
-    let bits = 0;
-    for (let i = 0; i < text.length; i += 1) {
-        const code = text.charCodeAt(i);
-        let value;
-        if (code >= 65 && code <= 90) {
-            value = code - 65;
-        } else if (code >= 97 && code <= 122) {
-            value = code - 97 + 26;
-        } else if (code >= 48 && code <= 57) {
-            value = code - 48 + 52;
-        } else if (code === 43) {
-            value = 62;
-        } else if (code === 47) {
-            value = 63;
-        } else {
-            continue;
-        }
-        buffer = (buffer << 6) | value;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out[at] = (buffer >> bits) & 255;
-            at += 1;
-        }
+    for (let i = 0; i < len; i += 4) {
+        const a = table[text.charCodeAt(i)];
+        const b = table[text.charCodeAt(i + 1)];
+        const c = table[text.charCodeAt(i + 2)];
+        const d = table[text.charCodeAt(i + 3)];
+        out[at] = (a << 2) | (b >> 4);
+        out[at + 1] = ((b & 15) << 4) | (c >> 2);
+        out[at + 2] = ((c & 3) << 6) | d;
+        at += 3;
+    }
+    // Padding, if the source ever has it.
+    if (len > 0 && text.charCodeAt(len - 1) === 61) {
+        at -= text.charCodeAt(len - 2) === 61 ? 2 : 1;
     }
     return out.subarray(0, at);
 }
@@ -109,6 +110,48 @@ const TEXTURE = (() => {
     const data = decode(RAW);
     return data.length === TEX_W * TEX_H * 4 ? data : fallback();
 })();
+
+/**
+ * One wave step at a boundary cell, where neighbours clamp to the edge. Kept off the interior
+ * loop so that loop carries no boundary branches.
+ * @param {Float32Array} current
+ * @param {Float32Array} next
+ * @param {number} x
+ * @param {number} y
+ * @param {number} wave
+ * @param {number} damping
+ * @param {number} peak
+ * @returns {number}
+ */
+function stepEdge(current, next, x, y, wave, damping, peak) {
+    const xm = x > 0 ? x - 1 : 0;
+    const xp = x < SIM_W - 1 ? x + 1 : SIM_W - 1;
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y < SIM_H - 1 ? y + 1 : SIM_H - 1;
+    const row = y * SIM_W;
+    const at = (row + x) * 2;
+    const h = current[at];
+    const average = (
+        current[(row + xm) * 2] +
+        current[(row + xp) * 2] +
+        current[(ym * SIM_W + x) * 2] +
+        current[(yp * SIM_W + x) * 2]
+    ) * 0.25;
+    let velocity = current[at + 1] + (average - h) * wave;
+    velocity *= damping;
+    const heightNow = h + velocity;
+    next[at] = heightNow;
+    next[at + 1] = velocity;
+    const ah = heightNow < 0 ? -heightNow : heightNow;
+    const av = velocity < 0 ? -velocity : velocity;
+    if (ah > peak) {
+        peak = ah;
+    }
+    if (av > peak) {
+        peak = av;
+    }
+    return peak;
+}
 
 /**
  * @param {number} width
@@ -339,30 +382,30 @@ function makeStage(width, height) {
         let peak = 0;
         const current = read;
         const next = write;
-        for (let y = 0; y < SIM_H; y += 1) {
-            const ym = y > 0 ? y - 1 : 0;
-            const yp = y < SIM_H - 1 ? y + 1 : SIM_H - 1;
+        const waveNow = wave;
+        const dampNow = damping;
+        const simRow = SIM_W * 2;
+
+        // Interior: every neighbour exists, so no boundary tests run. This is nearly all of
+        // the grid; the four edge rows/columns go through stepEdge below.
+        for (let y = 1; y < SIM_H - 1; y += 1) {
             const row = y * SIM_W;
-            const rowM = ym * SIM_W;
-            const rowP = yp * SIM_W;
-            for (let x = 0; x < SIM_W; x += 1) {
-                const xm = x > 0 ? x - 1 : 0;
-                const xp = x < SIM_W - 1 ? x + 1 : SIM_W - 1;
+            for (let x = 1; x < SIM_W - 1; x += 1) {
                 const at = (row + x) * 2;
                 const h = current[at];
                 const average = (
-                    current[(row + xm) * 2] +
-                    current[(row + xp) * 2] +
-                    current[(rowM + x) * 2] +
-                    current[(rowP + x) * 2]
+                    current[at - 2] +
+                    current[at + 2] +
+                    current[at - simRow] +
+                    current[at + simRow]
                 ) * 0.25;
-                let velocity = current[at + 1] + (average - h) * wave;
-                velocity *= damping;
+                let velocity = current[at + 1] + (average - h) * waveNow;
+                velocity *= dampNow;
                 const heightNow = h + velocity;
                 next[at] = heightNow;
                 next[at + 1] = velocity;
-                const ah = ABS(heightNow);
-                const av = ABS(velocity);
+                const ah = heightNow < 0 ? -heightNow : heightNow;
+                const av = velocity < 0 ? -velocity : velocity;
                 if (ah > peak) {
                     peak = ah;
                 }
@@ -370,6 +413,16 @@ function makeStage(width, height) {
                     peak = av;
                 }
             }
+        }
+
+        // Border: 2 * (SIM_W + SIM_H) - 4 cells, where the stencil clamps to the edge.
+        for (let x = 0; x < SIM_W; x += 1) {
+            peak = stepEdge(current, next, x, 0, waveNow, dampNow, peak);
+            peak = stepEdge(current, next, x, SIM_H - 1, waveNow, dampNow, peak);
+        }
+        for (let y = 1; y < SIM_H - 1; y += 1) {
+            peak = stepEdge(current, next, 0, y, waveNow, dampNow, peak);
+            peak = stepEdge(current, next, SIM_W - 1, y, waveNow, dampNow, peak);
         }
         read = next;
         write = current;
@@ -581,6 +634,21 @@ function makeStage(width, height) {
             const texMaxY = TEX_H - 1;
             const ringX = lastNx * width;
             const ringY = lastNy * height;
+            const ring = 4 + hold * 7;
+            const ringPad = ring + 2;
+            const ringX0 = ringX - ringPad;
+            const ringX1 = ringX + ringPad;
+            const ringY0 = ringY - ringPad;
+            const ringY1 = ringY + ringPad;
+            // Local aliases: the interpreter resolves every closure read as an upvalue lookup,
+            // and this loop runs width * height times per frame.
+            const out = words;
+            const cur = read;
+            const src = source32;
+            const simW = SIM_W;
+            const simH = SIM_H;
+            const texW = TEX_W;
+            const simRow = simW * 2;
             // Repaint the texture with the koi before sampling it through the water.
             source.set(TEXTURE);
             drawFlakes(source, fishT);
@@ -588,31 +656,41 @@ function makeStage(width, height) {
             let at = 0;
             for (let y = 0; y < height; y += 1) {
                 const v = y * invH;
-                const sy = v * SIM_H;
+                const sy = v * simH;
                 let sy0 = sy | 0;
                 if (sy0 < 0) {
                     sy0 = 0;
-                } else if (sy0 > SIM_H - 2) {
-                    sy0 = SIM_H - 2;
+                } else if (sy0 > simH - 2) {
+                    sy0 = simH - 2;
                 }
+                const fv = sy - sy0;
+                const row = sy0 * simW;
+                const ringRow = holding && y >= ringY0 && y <= ringY1;
                 for (let x = 0; x < width; x += 1) {
                     const u = x * invW;
-                    const sx = u * SIM_W;
+                    const sx = u * simW;
                     let sx0 = sx | 0;
                     if (sx0 < 0) {
                         sx0 = 0;
-                    } else if (sx0 > SIM_W - 2) {
-                        sx0 = SIM_W - 2;
+                    } else if (sx0 > simW - 2) {
+                        sx0 = simW - 2;
                     }
-                    const base = (sy0 * SIM_W + sx0) * 2;
-                    const h = read[base];
-                    const hX = read[base + 2];
-                    const hY = read[base + SIM_W * 2];
+                    const fu = sx - sx0;
+
+                    // Bilinear height, and the exact gradient of that bilinear patch. Sampling
+                    // the height at the pixel's sub-cell position keeps the wavefront round
+                    // instead of snapping to the grid and turning into a diamond at 1x/2x.
+                    const base = (row + sx0) * 2;
+                    const below = base + simRow;
+                    const h00 = cur[base];
+                    const h10 = cur[base + 2];
+                    const h01 = cur[below];
+                    const h11 = cur[below + 2];
 
                     // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
                     // dominate the PS frame, and at this scale this is visually the same.
-                    let ox = (hX - h) * SIM_W;
-                    let oy = (hY - h) * SIM_H;
+                    let ox = ((h10 - h00) * (1 - fv) + (h11 - h01) * fv) * simW;
+                    let oy = ((h01 - h00) * (1 - fu) + (h11 - h10) * fu) * simH;
                     if (ox > 1) {
                         ox = 1;
                     } else if (ox < -1) {
@@ -636,15 +714,8 @@ function makeStage(width, height) {
                     } else if (sv > 1) {
                         sv = 1;
                     }
-                    let ix = (su * texMaxX) | 0;
-                    if (ix > TEX_W - 1) {
-                        ix = TEX_W - 1;
-                    }
-                    let iy = (sv * texMaxY) | 0;
-                    if (iy > TEX_H - 1) {
-                        iy = TEX_H - 1;
-                    }
-                    const texel = source32[iy * TEX_W + ix];
+                    // su/sv are clamped to [0, 1], so truncation cannot leave the texture.
+                    const texel = src[((sv * texMaxY) | 0) * texW + ((su * texMaxX) | 0)];
                     const red = texel & 255;
                     const green = (texel >>> 8) & 255;
                     const blue = (texel >>> 16) & 255;
@@ -657,12 +728,14 @@ function makeStage(width, height) {
                     let r = red + specular;
                     let g = green + specular;
                     let b = blue + specular;
-                    if (holding) {
+
+                    // The charge ring is a ~1.2 px band; only its bounding box pays for the sqrt.
+                    if (ringRow && x >= ringX0 && x <= ringX1) {
                         const pdx = x - ringX;
                         const pdy = y - ringY;
                         const pd = SQRT(pdx * pdx + pdy * pdy);
-                        const ring = 4 + hold * 7;
-                        let edge = 1 - ABS(pd - ring) / 1.2;
+                        const off = pd - ring;
+                        let edge = 1 - (off < 0 ? -off : off) / 1.2;
                         if (edge < 0) {
                             edge = 0;
                         } else if (edge > 1) {
@@ -675,25 +748,20 @@ function makeStage(width, height) {
                             b = b + (255 - b) * mix;
                         }
                     }
+                    // Red, green and specular are non-negative, so only the top clamps.
                     let ri = r | 0;
                     let gi = g | 0;
                     let bi = b | 0;
-                    if (ri < 0) {
-                        ri = 0;
-                    } else if (ri > 255) {
+                    if (ri > 255) {
                         ri = 255;
                     }
-                    if (gi < 0) {
-                        gi = 0;
-                    } else if (gi > 255) {
+                    if (gi > 255) {
                         gi = 255;
                     }
-                    if (bi < 0) {
-                        bi = 0;
-                    } else if (bi > 255) {
+                    if (bi > 255) {
                         bi = 255;
                     }
-                    words[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
+                    out[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
                     at += 1;
                 }
             }

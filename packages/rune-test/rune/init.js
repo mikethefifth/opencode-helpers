@@ -80,7 +80,7 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.23";
+const BUILD = "2026-12-05.24";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
