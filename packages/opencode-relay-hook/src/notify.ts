@@ -1,0 +1,162 @@
+import type { PushConfig } from "./config.ts"
+import type { APNsClient, PushPayload } from "./apns.ts"
+import { claim } from "./dedupe.ts"
+import { isEnabled } from "./state.ts"
+
+export interface PermissionAsked {
+  readonly type: "permission.asked"
+  readonly data: {
+    readonly id?: string
+    readonly sessionID: string
+    readonly action: string
+    readonly resources?: readonly string[]
+    readonly message?: string
+  }
+}
+
+export interface FormCreated {
+  readonly type: "form.created"
+  readonly data: {
+    readonly form?: {
+      readonly id?: string
+      readonly sessionID: string
+      readonly title?: string
+      readonly metadata?: Record<string, unknown>
+      readonly fields?: readonly {
+        readonly key?: string
+        readonly title?: string
+        readonly description?: string
+        readonly label?: string
+      }[]
+    }
+  }
+}
+
+export type WatchEvent = PermissionAsked | FormCreated
+
+export interface Notification {
+  readonly key: string
+  readonly sessionID: string
+  readonly payload: PushPayload
+}
+
+export function notificationFor(event: WatchEvent, config: PushConfig): Notification | null {
+  if (event.type === "permission.asked") {
+    const data = event.data
+    const action = text(data.action) ?? "permission"
+    const resources = (data.resources ?? []).map(text).filter((value): value is string => !!value)
+    const detail = text(data.message) ?? (resources.length > 0 ? action + ": " + resources.join(", ") : action + " needs your approval")
+    return {
+      key: "permission:" + (text(data.id) ?? data.sessionID + ":" + action),
+      sessionID: data.sessionID,
+      payload: payload("Permission needed", clip(detail, 180), data.sessionID, "permission", config.sound),
+    }
+  }
+
+  const form = event.data.form
+  if (!form) return null
+  const kind = text(form.metadata?.kind)
+  if (kind && !config.formKinds.has(kind)) return null
+  const field = form.fields?.find((candidate) => text(candidate.description) || text(candidate.title) || text(candidate.label))
+  const question = text(form.title) && text(form.title) !== "Questions"
+    ? text(form.title)
+    : text(field?.description) ?? text(field?.title) ?? text(field?.label) ?? "OpenCode has a question for you"
+  return {
+    key: "form:" + (text(form.id) ?? form.sessionID + ":" + (question ?? "")),
+    sessionID: form.sessionID,
+    payload: payload("Question", clip(question ?? "OpenCode has a question for you", 180), form.sessionID, "question", config.sound),
+  }
+}
+
+export interface PushTransport {
+  readonly config: PushConfig
+  readonly client: APNsClient
+}
+
+export class Notifier {
+  private readonly initial?: PushTransport
+  private readonly resolveTransport?: () => PushTransport | undefined
+  private readonly sent = new Map<string, number>()
+  private readonly sessions = new Map<string, number>()
+  private readonly resolveRoot?: (sessionID: string) => Promise<string>
+
+  /// The transport can be a fixed pair or a resolver that re-reads the config
+  /// for every event, so a token the iPhone just wrote is used immediately.
+  constructor(
+    transport: PushTransport | (() => PushTransport | undefined),
+    resolveRoot?: (sessionID: string) => Promise<string>,
+  ) {
+    if (typeof transport === "function") {
+      this.resolveTransport = transport
+    } else {
+      this.initial = transport
+    }
+    this.resolveRoot = resolveRoot
+  }
+
+  async handle(event: WatchEvent): Promise<void> {
+    if (!isEnabled()) return
+    const transport = this.resolveTransport ? this.resolveTransport() : this.initial
+    if (!transport) return
+    const { config, client } = transport
+    const notification = notificationFor(event, config)
+    if (!notification) return
+    if (!claim(notification.key)) return
+    const now = Date.now()
+    const previous = this.sent.get(notification.key)
+    if (previous && now - previous < 10 * 60_000) return
+    const lastSession = this.sessions.get(notification.sessionID)
+    if (lastSession && now - lastSession < config.cooldownMs) return
+    this.sent.set(notification.key, now)
+    this.sessions.set(notification.sessionID, now)
+    prune(this.sent, now)
+    prune(this.sessions, now)
+
+    const root = this.resolveRoot ? await this.resolveRoot(notification.sessionID) : notification.sessionID
+    if (!root || root === "global") return
+    const result = await client.send(
+      config.token,
+      config.topic,
+      config.environment,
+      { ...notification.payload, sessionID: root },
+      notification.key,
+    )
+    if (result.ok) {
+      if (config.debug) console.info("[watch-push] sent " + notification.key)
+      return
+    }
+    console.warn("[watch-push] APNs " + result.status + " " + (result.reason ?? "failed"))
+    if (result.reason?.includes("BadDeviceToken")) {
+      console.warn("[watch-push] token/environment mismatch; tap Update Mac token in the iPhone app")
+    }
+    if (result.status === 410) {
+      console.warn("[watch-push] token is no longer valid; tap Update Mac token in the iPhone app")
+    }
+  }
+}
+
+export function payload(title: string, body: string, sessionID: string, kind: string, sound: string | false): PushPayload {
+  const aps: Record<string, unknown> = {
+    alert: { title, body },
+  }
+  if (sound) aps.sound = sound
+  return { aps, sessionID, kind }
+}
+
+export function clip(value: string, max: number): string {
+  const flat = value.replace(/\s+/g, " ").trim()
+  if (flat.length <= max) return flat
+  return flat.slice(0, Math.max(1, max - 1)).replace(/[\s.,;:!?-]+$/, "") + "…"
+}
+
+function text(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.replace(/\s+/g, " ").trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function prune(map: Map<string, number>, now: number): void {
+  for (const [key, at] of map) {
+    if (now - at > 10 * 60_000) map.delete(key)
+  }
+}
