@@ -1,7 +1,7 @@
 import type { PushConfig } from "./config.ts"
 import type { APNsClient, PushPayload } from "./apns.ts"
 import { claim } from "./dedupe.ts"
-import { isEnabled } from "./state.ts"
+import { isEnabled, isQuiet } from "./state.ts"
 
 export interface PermissionAsked {
   readonly type: "permission.asked"
@@ -32,7 +32,32 @@ export interface FormCreated {
   }
 }
 
+export interface PermissionReplied {
+  readonly type: "permission.replied"
+  readonly data: {
+    readonly sessionID: string
+    readonly requestID?: string
+    readonly reply?: string
+  }
+}
+
+export interface FormReplied {
+  readonly type: "form.replied"
+  readonly data: {
+    readonly id?: string
+    readonly sessionID: string
+    readonly answer?: Record<string, unknown>
+  }
+}
+
 export type WatchEvent = PermissionAsked | FormCreated
+export type WatchReplyEvent = PermissionReplied | FormReplied
+
+/// The server does not tag who answered, so a reply is a quiet-window signal
+/// rather than a notification: only the Watch's own `seen` handshake can tell.
+export function isReplyEvent(event: WatchEvent | WatchReplyEvent): event is WatchReplyEvent {
+  return event.type === "permission.replied" || event.type === "form.replied"
+}
 
 export interface Notification {
   readonly key: string
@@ -99,6 +124,12 @@ export class Notifier {
     const transport = this.resolveTransport ? this.resolveTransport() : this.initial
     if (!transport) return
     const { config, client } = transport
+    // A reply landed on the desktop, so the person is already looking at the
+    // work: stay quiet instead of buzzing the wrist for what comes next.
+    if (isQuiet()) {
+      if (config.debug) console.info("[watch-push] quiet; skipped " + event.type)
+      return
+    }
     const notification = notificationFor(event, config)
     if (!notification) return
     if (!claim(notification.key)) return

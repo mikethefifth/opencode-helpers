@@ -25,8 +25,31 @@ export const WatchPush = Rpc.define({
       },
       output: {
         type: "object",
-        properties: { enabled: { type: "boolean" }, hasToken: { type: "boolean" } },
-        required: ["enabled", "hasToken"],
+        properties: {
+          enabled: { type: "boolean" },
+          hasToken: { type: "boolean" },
+          /// Epoch ms when the quiet window ends, or null when pushes flow.
+          quietUntil: { type: ["number", "null"] },
+        },
+        required: ["enabled", "hasToken", "quietUntil"],
+        additionalProperties: false,
+      },
+    },
+    /// The Watch announces that it is awake. `opening` means the app was just
+    /// opened, which also ends any quiet window.
+    seen: {
+      input: {
+        type: "object",
+        properties: { opening: { type: "boolean" } },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          at: { type: "number" },
+          quietUntil: { type: ["number", "null"] },
+        },
+        required: ["at", "quietUntil"],
         additionalProperties: false,
       },
     },

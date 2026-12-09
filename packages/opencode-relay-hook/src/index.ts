@@ -1,9 +1,9 @@
 import { Plugin } from "@opencode/plugin"
 import { APNsClient, loadPrivateKey } from "./apns.ts"
 import { WatchPush } from "./rpc.ts"
-import { isEnabled, setEnabled } from "./state.ts"
+import { isEnabled, noteReply, noteWatchSeen, quietUntil, setEnabled } from "./state.ts"
 import { resolveConfig, type PushConfig } from "./config.ts"
-import { Notifier, type WatchEvent } from "./notify.ts"
+import { Notifier, isReplyEvent, type WatchEvent, type WatchReplyEvent } from "./notify.ts"
 import { sendTestPush } from "./test-push.ts"
 import { TOKEN_HINT, TOKEN_PATTERN, clearToken, hasToken, setToken } from "./token.ts"
 
@@ -30,7 +30,13 @@ export default Plugin.define({
         console.info("[watch-push] " + (enabled ? "enabled" : "disabled") + " from the iPhone")
         return { enabled }
       },
-      getStatus: async () => ({ enabled: isEnabled(), hasToken: hasToken() }),
+      getStatus: async () => ({ enabled: isEnabled(), hasToken: hasToken(), quietUntil: quietUntil() }),
+      seen: async (input) => {
+        const opening = (input as { opening?: unknown }).opening === true
+        const result = noteWatchSeen({ opening })
+        if (opening) console.info("[watch-push] Watch opened; quiet window cleared")
+        return result
+      },
       setToken: async (input, rpc) => {
         const token = (input as { token?: unknown }).token
         if (typeof token !== "string" || !TOKEN_PATTERN.test(token.trim())) {
@@ -126,11 +132,18 @@ export default Plugin.define({
     const controller = new AbortController()
     const loop = (async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["permission.asked", "form.created"],
+        types: ["permission.asked", "form.created", "permission.replied", "form.replied"],
         signal: controller.signal,
       })) {
         try {
-          await notifier.handle(event as unknown as WatchEvent)
+          if (isReplyEvent(event as unknown as WatchEvent | WatchReplyEvent)) {
+            // Answered somewhere. The Watch said `seen` moments before its own
+            // reply; a stale handshake means the desktop answered instead.
+            const until = noteReply()
+            if (until) console.info("[watch-push] reply on the desktop; quiet until " + new Date(until).toISOString())
+          } else {
+            await notifier.handle(event as unknown as WatchEvent)
+          }
         } catch (error) {
           console.warn("[watch-push] " + messageOf(error))
         }
