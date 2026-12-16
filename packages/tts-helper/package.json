@@ -1,0 +1,12 @@
+{
+  "name": "@jakedowns/opencode-tts-helper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Rune plugin: read session messages aloud with the system speech engine",
+  "files": [
+    "rune",
+    "README.md"
+  ],
+  "license": "MIT"
+}
