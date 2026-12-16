@@ -15,10 +15,22 @@ idea, without a browser or a cloud voice.
   (`session.message`), alongside Copy / Quote / Copy message / Fork from here / Undo.
 - **Assistant response footer:** a **Read aloud** button under each assistant turn
   (`session.message.footer`); it changes to **Stop speaking** while that message is playing.
+- **Native settings page:** **Settings › TTS helper** (or the palette command **TTS helper:
+  settings**) for speech rate and voice.
 
 Starting another message cancels the current one (the host's `SpeakAsync` behaviour). The menu
 uses the host's message body text; the footer button fetches the message through
 `GET /api/session/:sessionID/message/:messageID` and reads its text parts.
+
+## Settings
+
+**Settings › TTS helper** has:
+
+- **Speech rate** — 0.5×, 0.75×, 1× (normal), 1.25×, 1.5×, 1.75×, 2×.
+- **Voice** — **System default** or any installed OS voice (loaded with `Audio.VoicesAsync`).
+
+Both are persisted in Rune's plugin store and apply to the next **Read aloud**. Rune's settings
+control is a dropdown (`ui.select`); contract 1.15 does not expose a slider.
 
 ## Selection limitation
 
@@ -49,7 +61,8 @@ the server's read-only HTTP API.
 
 ## Notes
 
-- Uses the system default voice and rate.
+- Uses the configured voice and rate (the system defaults until changed). Changing them affects
+  the next utterance, not one already playing.
 - `Audio.SpeakAsync` resolves when speech finishes; `Stop speaking`, a new message, or the
   plugin going away cancels it.
 - Messages with no text parts (e.g. tool-only turns) show a "no text" note instead of speaking.

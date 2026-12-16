@@ -14,11 +14,48 @@ module.exports = plugin.defineWindow((ctx) => {
     const Server = ctx.GetService("Server");
     const Sessions = ctx.GetService("Sessions");
     const Toast = ctx.GetService("Toast");
+    const Store = ctx.GetService("Store");
+    const Layout = ctx.GetService("Layout");
 
     const changed = ctx.CreateSignal();
     /** @type {string | null} */
     let speakingId = null;
     let generation = 0;
+
+    // Speech preferences, persisted in Rune's plugin store.
+    const speakRate = Store.Value("speakRate", 1);
+    const speakVoice = Store.Value("speakVoice", "");
+    const RATE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+    /** @type {Array<{ id: string, name: string, locale?: string }>} */
+    let voices = [];
+    let voicesLoaded = false;
+
+    function normalizeRate(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) {
+            return 1;
+        }
+        return Math.min(2, Math.max(0.5, Math.round(n * 100) / 100));
+    }
+
+    if (typeof Audio.VoicesAsync === "function") {
+        Audio.VoicesAsync()
+            .then((list) => {
+                voices = Array.isArray(list)
+                    ? list.filter((item) => item && typeof item.id === "string")
+                    : [];
+            })
+            .catch(() => {
+                voices = [];
+            })
+            .finally(() => {
+                voicesLoaded = true;
+                changed.Fire();
+            });
+    } else {
+        voicesLoaded = true;
+    }
 
     /** Extract the readable text parts from a session message record. */
     function messageText(message) {
@@ -70,9 +107,14 @@ module.exports = plugin.defineWindow((ctx) => {
         const mine = ++generation;
         speakingId = messageId ?? null;
         changed.Fire();
+        const options = { rate: normalizeRate(speakRate.Get()) };
+        const picked = String(speakVoice.Get() || "").trim();
+        if (picked) {
+            options.voice = picked;
+        }
         let completed = false;
         try {
-            completed = await Audio.SpeakAsync(body);
+            completed = await Audio.SpeakAsync(body, options);
         } catch (error) {
             if (mine === generation) {
                 speakingId = null;
@@ -133,6 +175,102 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         await speak(text, messageId);
     }
+
+    // Native Settings page: system voice and speed for Read aloud.
+    function renderSettings(view) {
+        return view.Memo(
+            "tts-settings",
+            changed.Version() + ":" + speakRate.Version() + ":" + speakVoice.Version(),
+            () => {
+                const rateOptions = RATE_PRESETS.map((value) => ({
+                    value: String(value),
+                    label: value === 1 ? "1× (normal)" : value + "×",
+                }));
+                const voiceOptions = [{ value: "", label: "System default" }];
+                for (const item of voices) {
+                    const label = item.locale
+                        ? item.name + " (" + item.locale + ")"
+                        : item.name;
+                    voiceOptions.push({ value: item.id, label });
+                }
+                return ui.col({ w: "full", gap: 16 }, [
+                    ui.settingsList({ title: "Read aloud" }, [
+                        ui.settingsRow(
+                            {
+                                id: "rate",
+                                title: "Speech rate",
+                                description:
+                                    "Speed of the system voice; applies to the next Read aloud.",
+                            },
+                            ui.select({
+                                value: String(normalizeRate(speakRate.Get())),
+                                options: rateOptions,
+                                onChange: view.Handler((event) => {
+                                    const value =
+                                        event && typeof event === "object"
+                                            ? event.value
+                                            : event;
+                                    if (value !== undefined) {
+                                        speakRate.Set(normalizeRate(value));
+                                        changed.Fire();
+                                    }
+                                }),
+                            })
+                        ),
+                        ui.settingsRow(
+                            {
+                                id: "voice",
+                                title: "Voice",
+                                description: voicesLoaded
+                                    ? "The installed system voice used for Read aloud."
+                                    : "Loading installed voices…",
+                            },
+                            ui.select({
+                                value: String(speakVoice.Get() || ""),
+                                options: voiceOptions,
+                                placeholder: "System default",
+                                disabled: !voicesLoaded,
+                                onChange: view.Handler((event) => {
+                                    const value =
+                                        event && typeof event === "object"
+                                            ? event.value
+                                            : event;
+                                    if (typeof value === "string") {
+                                        speakVoice.Set(value);
+                                        changed.Fire();
+                                    }
+                                }),
+                            })
+                        ),
+                    ]),
+                ]);
+            }
+        );
+    }
+
+    ctx.AddSettingsPage({
+        id: "tts",
+        title: "TTS helper",
+        description: "System speech rate and voice for Read aloud",
+        icon: "checklist",
+        entries: [
+            { id: "rate", title: "Speech rate" },
+            { id: "voice", title: "Voice" },
+        ],
+        render: (view) => renderSettings(view),
+    });
+
+    ctx.AddCommand({
+        id: "settings",
+        title: "TTS helper: settings",
+        description: "Choose the Read aloud speech rate and voice",
+        keywords: "tts read aloud speech rate speed voice settings",
+        group: "TTS helper",
+        section: "general",
+        run: () => {
+            Layout.OpenSettings("tts");
+        },
+    });
 
     // Right-click menu on a timeline message: read it or stop.
     ctx.AddMenuItem({
