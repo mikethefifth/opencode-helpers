@@ -41,6 +41,16 @@ export function assertToken(token: string): void {
   if (!TOKEN_PATTERN.test(token)) throw new Error(TOKEN_HINT)
 }
 
+/// ActivityKit push tokens are not 32-byte APNs device tokens: the
+/// push-to-start and per-activity tokens Apple issues are longer (68 bytes /
+/// 136 hex characters today). Accept any hex token of at least 32 characters.
+export const ACTIVITY_TOKEN_PATTERN = /^[0-9a-fA-F]{32,}$/
+export const ACTIVITY_TOKEN_HINT = "a Live Activity token is hexadecimal; ActivityKit's are 136 characters"
+
+export function assertActivityToken(token: string): void {
+  if (!ACTIVITY_TOKEN_PATTERN.test(token)) throw new Error(ACTIVITY_TOKEN_HINT)
+}
+
 // MARK: Phone and Live Activity tokens
 
 export function hasPhoneToken(): boolean {
@@ -85,7 +95,7 @@ export function setLiveActivityTokens(input: LiveActivityRegistration): { startT
   }
   if (typeof input.startToken === "string" && input.startToken.trim().length > 0) {
     const token = input.startToken.trim().toLowerCase()
-    assertToken(token)
+    assertActivityToken(token)
     config.liveActivityStartToken = token
   }
   const current: Record<string, string> = isRecord(config.liveActivityTokens)
@@ -96,7 +106,7 @@ export function setLiveActivityTokens(input: LiveActivityRegistration): { startT
     const key = id.trim()
     if (!key) continue
     const trimmed = token.trim().toLowerCase()
-    assertToken(trimmed)
+    assertActivityToken(trimmed)
     current[key] = trimmed
   }
   if (Object.keys(current).length > 0) config.liveActivityTokens = current

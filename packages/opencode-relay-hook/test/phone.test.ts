@@ -150,6 +150,18 @@ test("phone and Live Activity tokens are stored, merged, removed and cleared", (
   assert.deepEqual(clearLiveActivityTokens(), { cleared: false })
 })
 
+test("ActivityKit tokens (136 hex characters) are accepted for Live Activities", () => {
+  const { config } = sandbox()
+  writeFileSync(config, JSON.stringify({ keyId: "keep-me" }))
+  const start = "ab".repeat(68)
+  const update = "cd".repeat(68)
+  assert.deepEqual(setLiveActivityTokens({ startToken: start, tokens: { act1: update } }), { startToken: true, activities: 1 })
+  const saved = JSON.parse(readFileSync(config, "utf8"))
+  assert.equal(saved.liveActivityStartToken, start)
+  assert.deepEqual(saved.liveActivityTokens, { act1: update })
+  assert.throws(() => setLiveActivityTokens({ startToken: "not-hex" }), /136 characters/)
+})
+
 test("alerts go to the phone too, and the wrist quiet window does not mute the phone", async () => {
   sandbox()
   const apns = await fakeAPNs()

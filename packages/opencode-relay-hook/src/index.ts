@@ -7,6 +7,8 @@ import { Notifier, isReplyEvent, type WatchEvent, type WatchReplyEvent } from ".
 import { LiveActivityTracker, type ActivityEvent } from "./live-activity.ts"
 import { sendPhoneTestPush, sendTestPush } from "./test-push.ts"
 import {
+  ACTIVITY_TOKEN_HINT,
+  ACTIVITY_TOKEN_PATTERN,
   TOKEN_HINT,
   TOKEN_PATTERN,
   clearLiveActivityTokens,
@@ -115,14 +117,14 @@ export default Plugin.define({
             return rpc.error("invalid", "tokens must be an object of activity id to token", { reason: "expected { [activityId]: token }" })
           }
           for (const [id, value] of Object.entries(raw.tokens as Record<string, unknown>)) {
-            if (typeof value !== "string" || !TOKEN_PATTERN.test(value.trim())) {
-              return rpc.error("invalid", "That doesn't look like a Live Activity token", { reason: TOKEN_HINT })
+            if (typeof value !== "string" || !ACTIVITY_TOKEN_PATTERN.test(value.trim())) {
+              return rpc.error("invalid", "That doesn't look like a Live Activity token", { reason: ACTIVITY_TOKEN_HINT })
             }
             tokens[id] = value
           }
         }
-        if (raw.startToken !== undefined && (typeof raw.startToken !== "string" || !TOKEN_PATTERN.test(raw.startToken.trim()))) {
-          return rpc.error("invalid", "That doesn't look like a Live Activity start token", { reason: TOKEN_HINT })
+        if (raw.startToken !== undefined && (typeof raw.startToken !== "string" || !ACTIVITY_TOKEN_PATTERN.test(raw.startToken.trim()))) {
+          return rpc.error("invalid", "That doesn't look like a Live Activity start token", { reason: ACTIVITY_TOKEN_HINT })
         }
         const remove = Array.isArray(raw.remove) ? raw.remove.filter((id): id is string => typeof id === "string") : []
         try {
