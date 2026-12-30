@@ -1,8 +1,46 @@
 # opencode-relay-hook
 
-Sends an APNs alert to the Apple Watch when OpenCode asks for permission or asks a
-question. It runs inside the OpenCode server on the Mac and talks to APNs
-directly — no Cloudflare Worker, DreamHost endpoint or public callback URL.
+Sends APNs alerts to the Apple Watch and the iPhone when OpenCode asks for
+permission or asks a question, and keeps the iPhone's sessions Live Activity
+up to date while runs start and finish. It runs inside the OpenCode server on
+the Mac and talks to APNs directly — no Cloudflare Worker, DreamHost endpoint
+or public callback URL.
+
+## iPhone and Live Activity
+
+The same config file carries the extra tokens; all of them are optional.
+
+| Key | Env | Meaning |
+| --- | --- | --- |
+| `phoneToken` | `OPENCODE_APNS_PHONE_TOKEN` | iPhone APNs token. Alerts go to the phone as well as the Watch. |
+| `phoneTopic` | `OPENCODE_APNS_PHONE_TOPIC` | iPhone bundle id. Default: `topic` with a trailing `.watchkitapp` removed. |
+| `liveActivityStartToken` | `OPENCODE_APNS_LIVE_ACTIVITY_START_TOKEN` | ActivityKit push-to-start token. |
+| `liveActivityTokens` | — | `{ "<activity id>": "<update token>" }`, written by the phone over RPC. |
+| `serverName` | `OPENCODE_APNS_SERVER_NAME` | Shown on a Live Activity started by push. Default: the Mac's hostname. |
+
+A config with only a phone token (no Watch `token`) is valid.
+
+- **Phone alerts** use the phone topic and the same payload as the Watch
+  (`aps.alert`, `sessionID`, `kind`). The wrist quiet window does not mute the
+  phone.
+- **Live Activity** events are tracked in `src/live-activity.ts`:
+  - `session.status` (`busy`/`retry` → working, `idle` → done) and
+    `session.idle` update the working list.
+  - `permission.asked` / `form.created` move the session to `needsYou`;
+    `permission.replied` / `form.replied` clear it.
+  - With registered activity tokens, every change sends an ActivityKit
+    `update` push (`apns-push-type: liveactivity`, topic
+    `<phoneTopic>.push-type.liveactivity`) and an `end` when everything is
+    clear. With no activity tokens yet, the push-to-start token gets one
+    `start` push when a run begins.
+  - `content-state` matches `SessionActivityAttributes.ContentState` in the
+    OpenWatch app (`needsYou`, `working`, `updatedAt`, `connected`), with
+    `updatedAt` in seconds since the Apple reference date.
+- **New `watch-push` RPC methods** (called by the OpenWatch iPhone app):
+  `setPhoneToken`, `clearPhoneToken`, `setLiveActivity` (`startToken`,
+  `tokens`, `remove`, `clear`), `clearLiveActivity`, `testPhone`.
+  `getStatus` now also returns `hasPhoneToken`, `hasLiveActivityStartToken`
+  and `activities`.
 
 ## Why
 

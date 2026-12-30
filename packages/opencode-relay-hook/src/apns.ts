@@ -12,6 +12,16 @@ export interface PushPayload {
   readonly aps: Record<string, unknown>
   readonly sessionID?: string
   readonly kind?: string
+  readonly [key: string]: unknown
+}
+
+export interface SendOptions {
+  /** APNs push type: alert (default), background or liveactivity. */
+  readonly pushType?: "alert" | "background" | "liveactivity"
+  /** 10 for immediate (default), 5 for background/liveactivity. */
+  readonly priority?: number
+  /** apns-expiration in seconds; 0 (default) means deliver now or drop. */
+  readonly expiration?: number
 }
 
 export function loadPrivateKey(path: string): KeyObject {
@@ -53,6 +63,7 @@ export class APNsClient {
     environment: "development" | "production",
     payload: PushPayload,
     collapseID?: string,
+    options: SendOptions = {},
   ): Promise<PushResult> {
     const origin = this.origin ?? (environment === "production" ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com")
     const jwt = this.token()
@@ -82,9 +93,9 @@ export class APNsClient {
         ":path": "/3/device/" + deviceToken,
         "authorization": "bearer " + jwt,
         "apns-topic": topic,
-        "apns-push-type": "alert",
-        "apns-priority": "10",
-        "apns-expiration": "0",
+        "apns-push-type": options.pushType ?? "alert",
+        "apns-priority": String(options.priority ?? 10),
+        "apns-expiration": String(options.expiration ?? 0),
         "content-type": "application/json",
       }
       if (collapseID) headers["apns-collapse-id"] = collapseID.slice(0, 64)

@@ -1,5 +1,5 @@
 import type { PushConfig } from "./config.ts"
-import type { APNsClient, PushPayload } from "./apns.ts"
+import type { APNsClient, PushPayload, PushResult } from "./apns.ts"
 import { claim } from "./dedupe.ts"
 import { isEnabled, isQuiet } from "./state.ts"
 
@@ -125,8 +125,11 @@ export class Notifier {
     if (!transport) return
     const { config, client } = transport
     // A reply landed on the desktop, so the person is already looking at the
-    // work: stay quiet instead of buzzing the wrist for what comes next.
-    if (isQuiet()) {
+    // work: stay quiet on the wrist instead of buzzing it for what comes next.
+    // The phone is not part of the wrist quiet window, so it still gets the
+    // alert when it has a token.
+    const quiet = isQuiet()
+    if (quiet && !config.phoneToken) {
       if (config.debug) console.info("[watch-push] quiet; skipped " + event.type)
       return
     }
@@ -145,25 +148,57 @@ export class Notifier {
 
     const root = this.resolveRoot ? await this.resolveRoot(notification.sessionID) : notification.sessionID
     if (!root || root === "global") return
-    const result = await client.send(
-      config.token,
-      config.topic,
-      config.environment,
-      { ...notification.payload, sessionID: root },
-      notification.key,
-    )
-    if (result.ok) {
-      if (config.debug) console.info("[watch-push] sent " + notification.key)
-      return
+    const body: PushPayload = { ...notification.payload, sessionID: root }
+
+    if (config.phoneToken) {
+      const result = await client.send(
+        config.phoneToken,
+        phoneTopicFor(config),
+        config.environment,
+        body,
+        notification.key,
+      )
+      this.log("phone", notification.key, result, config)
     }
-    console.warn("[watch-push] APNs " + result.status + " " + (result.reason ?? "failed"))
-    if (result.reason?.includes("BadDeviceToken")) {
-      console.warn("[watch-push] token/environment mismatch; tap Update Mac token in the iPhone app")
-    }
-    if (result.status === 410) {
-      console.warn("[watch-push] token is no longer valid; tap Update Mac token in the iPhone app")
+    if (quiet) return
+    if (config.token) {
+      const result = await client.send(
+        config.token,
+        config.topic,
+        config.environment,
+        body,
+        notification.key,
+      )
+      this.log("watch", notification.key, result, config)
     }
   }
+
+  private log(target: "watch" | "phone", key: string, result: PushResult, config: PushConfig): void {
+    if (result.ok) {
+      if (config.debug) console.info("[watch-push] sent " + target + " " + key)
+      return
+    }
+    console.warn("[watch-push] APNs " + target + " " + result.status + " " + (result.reason ?? "failed"))
+    if (result.reason?.includes("BadDeviceToken")) {
+      console.warn("[watch-push] " + target + " token/environment mismatch; re-register the device token")
+    }
+    if (result.status === 410) {
+      console.warn("[watch-push] " + target + " token is no longer valid; re-register the device token")
+    }
+  }
+}
+
+/// The iPhone topic. A Watch topic ends in ".watchkitapp"; the companion app
+/// is the same bundle id without that suffix. `phoneTopic` overrides it.
+export function phoneTopicFor(config: Pick<PushConfig, "topic" | "phoneTopic">): string {
+  if (config.phoneTopic) return config.phoneTopic
+  const suffix = ".watchkitapp"
+  return config.topic.endsWith(suffix) ? config.topic.slice(0, -suffix.length) : config.topic
+}
+
+/// ActivityKit pushes use the app's bundle id plus ".push-type.liveactivity".
+export function liveActivityTopicFor(config: Pick<PushConfig, "topic" | "phoneTopic">): string {
+  return phoneTopicFor(config) + ".push-type.liveactivity"
 }
 
 export function payload(title: string, body: string, sessionID: string, kind: string, sound: string | false): PushPayload {

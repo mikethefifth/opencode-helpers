@@ -41,6 +41,85 @@ export function assertToken(token: string): void {
   if (!TOKEN_PATTERN.test(token)) throw new Error(TOKEN_HINT)
 }
 
+// MARK: Phone and Live Activity tokens
+
+export function hasPhoneToken(): boolean {
+  const token: unknown = readConfigFile().phoneToken
+  return typeof token === "string" && token.trim().length > 0
+}
+
+/// Stores the iPhone's APNs token, keeping every other key intact.
+export function setPhoneToken(token: string): TokenWriteResult {
+  const trimmed = token.trim().toLowerCase()
+  assertToken(trimmed)
+  writeConfigFile({ ...readConfigFile(), phoneToken: trimmed })
+  return { present: true }
+}
+
+export function clearPhoneToken(): TokenWriteResult {
+  const config = readConfigFile()
+  if (!("phoneToken" in config)) return { present: false }
+  delete config.phoneToken
+  writeConfigFile(config)
+  return { present: false }
+}
+
+export interface LiveActivityRegistration {
+  /** Push-to-start token for the Live Activity type. */
+  readonly startToken?: string
+  /** Per-activity update tokens keyed by activity id. */
+  readonly tokens?: Readonly<Record<string, string>>
+  /** Activity ids whose tokens should be dropped (ended activities). */
+  readonly remove?: readonly string[]
+  /** Drop every Live Activity token before applying the rest. */
+  readonly clear?: boolean
+}
+
+/// Merges ActivityKit's push tokens into the config file. Tokens are not
+/// secrets, but the file also holds the Watch token, so it stays 0600.
+export function setLiveActivityTokens(input: LiveActivityRegistration): { startToken: boolean; activities: number } {
+  const config = readConfigFile()
+  if (input.clear) {
+    delete config.liveActivityStartToken
+    delete config.liveActivityTokens
+  }
+  if (typeof input.startToken === "string" && input.startToken.trim().length > 0) {
+    const token = input.startToken.trim().toLowerCase()
+    assertToken(token)
+    config.liveActivityStartToken = token
+  }
+  const current: Record<string, string> = isRecord(config.liveActivityTokens)
+    ? { ...(config.liveActivityTokens as Record<string, string>) }
+    : {}
+  for (const id of input.remove ?? []) delete current[id]
+  for (const [id, token] of Object.entries(input.tokens ?? {})) {
+    const key = id.trim()
+    if (!key) continue
+    const trimmed = token.trim().toLowerCase()
+    assertToken(trimmed)
+    current[key] = trimmed
+  }
+  if (Object.keys(current).length > 0) config.liveActivityTokens = current
+  else delete config.liveActivityTokens
+  if (!(input.clear === true && input.startToken === undefined && input.tokens === undefined && input.remove === undefined && Object.keys(config).length === 0)) {
+    writeConfigFile(config)
+  }
+  return {
+    startToken: typeof config.liveActivityStartToken === "string",
+    activities: Object.keys(current).length,
+  }
+}
+
+export function clearLiveActivityTokens(): { cleared: boolean } {
+  const config = readConfigFile()
+  const had = "liveActivityStartToken" in config || "liveActivityTokens" in config
+  if (!had) return { cleared: false }
+  delete config.liveActivityStartToken
+  delete config.liveActivityTokens
+  writeConfigFile(config)
+  return { cleared: true }
+}
+
 function readConfigFile(): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(readFileSync(watchPushConfigPath(), "utf8"))
