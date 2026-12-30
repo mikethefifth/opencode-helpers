@@ -2,6 +2,7 @@ import { hostname } from "node:os"
 import type { APNsClient, PushPayload } from "./apns.ts"
 import type { PushConfig } from "./config.ts"
 import { liveActivityTopicFor } from "./notify.ts"
+import { setLiveActivityTokens } from "./token.ts"
 
 /// Mirrors `SessionActivityAttributes.ContentState` in the iOS app
 /// (PhoneShared/SessionActivity.swift). Swift's default JSONEncoder writes Date
@@ -73,10 +74,18 @@ export const LIVE_ACTIVITY_OPTIONS = {
   expiration: 0,
 } as const
 
+/// How long a finished activity stays up showing "All clear" before the
+/// `end` push dismisses it. Matches LiveActivityController.clearLinger in the
+/// OpenWatch iPhone app.
+export const DEFAULT_CLEAR_LINGER_MS = 15 * 60_000
+
 /// Tracks which root sessions are working or need the person and pushes the
 /// matching content-state to ActivityKit: `update` to every registered
-/// activity token, `end` when everything is clear, or `start` with the
-/// push-to-start token when no activity is registered yet.
+/// activity token, `start` with the push-to-start token when no activity is
+/// registered yet. When everything finishes it pushes a final "All clear"
+/// update and schedules an `end` push after `clearLingerMs`, so the activity
+/// does not vanish before the person has seen the result. Pass
+/// `clearLingerMs: 0` to end immediately.
 export class LiveActivityTracker {
   private readonly working = new Map<string, string>()
   private readonly needsYou = new Map<string, { title: string; request: string }>()
@@ -85,15 +94,27 @@ export class LiveActivityTracker {
   private readonly titleFor?
   private readonly now
   private pushStarted = false
+  private readonly clearLingerMs
+  private clearEndTimer?: ReturnType<typeof setTimeout>
 
   constructor(options: {
     transport: ActivityTransport | (() => ActivityTransport | undefined)
     titleFor?: (sessionID: string) => Promise<string | undefined>
     now?: () => number
+    clearLingerMs?: number
   }) {
     this.resolveTransport = options.transport
     this.titleFor = options.titleFor
     this.now = options.now ?? (() => Date.now())
+    this.clearLingerMs = options.clearLingerMs ?? DEFAULT_CLEAR_LINGER_MS
+  }
+
+  /** Cancels a scheduled all-clear end push (plugin shutdown or tests). */
+  dispose(): void {
+    if (this.clearEndTimer) {
+      clearTimeout(this.clearEndTimer)
+      this.clearEndTimer = undefined
+    }
   }
 
   get isClear(): boolean {
@@ -204,17 +225,36 @@ export class LiveActivityTracker {
 
     if (tokens.length > 0) {
       if (this.isClear) {
-        for (const [, token] of tokens) {
-          const result = await client.send(token, topic, config.environment, endPayload(now), undefined, LIVE_ACTIVITY_OPTIONS)
-          if (!result.ok) warn("end", result.status, result.reason, config)
-        }
         this.pushStarted = false
+        if (this.clearLingerMs <= 0) {
+          for (const [id, token] of tokens) {
+            const result = await client.send(token, topic, config.environment, endPayload(now), undefined, LIVE_ACTIVITY_OPTIONS)
+            if (!result.ok) warn("end", result.status, result.reason, config)
+            this.forgetActivity(id)
+          }
+          return
+        }
+        // Show "All clear" first, then let the activity sit for the grace
+        // period before ending it.
+        const clearPayload = updatePayload(this.contentState(), now)
+        for (const [, token] of tokens) {
+          const result = await client.send(token, topic, config.environment, clearPayload, undefined, LIVE_ACTIVITY_OPTIONS)
+          if (!result.ok) warn("update", result.status, result.reason, config)
+        }
+        this.scheduleClearEnd(tokens, topic, config, client)
         return
       }
+      this.cancelClearEnd()
       const payload = updatePayload(this.contentState(), now)
-      for (const [, token] of tokens) {
+      for (const [id, token] of tokens) {
         const result = await client.send(token, topic, config.environment, payload, undefined, LIVE_ACTIVITY_OPTIONS)
-        if (!result.ok) warn("update", result.status, result.reason, config)
+        if (result.ok) continue
+        warn("update", result.status, result.reason, config)
+        // The activity is gone (dismissed or ended): forget its token so the
+        // next run can push-to-start instead of updating a dead token.
+        if (result.status === 410 || result.reason?.includes("BadDeviceToken") || result.reason?.includes("Unregistered")) {
+          this.forgetActivity(id)
+        }
       }
       return
     }
@@ -224,6 +264,44 @@ export class LiveActivityTracker {
     const result = await client.send(config.liveActivityStartToken, topic, config.environment, payload, undefined, LIVE_ACTIVITY_OPTIONS)
     if (result.ok) this.pushStarted = true
     else warn("start", result.status, result.reason, config)
+  }
+
+  private forgetActivity(id: string): void {
+    try {
+      setLiveActivityTokens({ remove: [id] })
+    } catch {
+      // The config file may be read-only in tests; the token still expires.
+    }
+  }
+
+  private cancelClearEnd(): void {
+    if (this.clearEndTimer) {
+      clearTimeout(this.clearEndTimer)
+      this.clearEndTimer = undefined
+    }
+  }
+
+  /// Sends `end` to every token left from the finished run once the grace
+  /// period is over, unless a new run cancelled the timer.
+  private scheduleClearEnd(
+    tokens: ReadonlyArray<readonly [string, string]>,
+    topic: string,
+    config: PushConfig,
+    client: APNsClient,
+  ): void {
+    if (this.clearEndTimer) return
+    this.clearEndTimer = setTimeout(() => {
+      this.clearEndTimer = undefined
+      void (async () => {
+        const now = this.now()
+        for (const [id, token] of tokens) {
+          const result = await client.send(token, topic, config.environment, endPayload(now), undefined, LIVE_ACTIVITY_OPTIONS)
+          if (!result.ok && config.debug) warn("end", result.status, result.reason, config)
+          this.forgetActivity(id)
+        }
+      })()
+    }, this.clearLingerMs)
+    this.clearEndTimer.unref?.()
   }
 }
 

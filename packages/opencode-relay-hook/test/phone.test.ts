@@ -198,6 +198,7 @@ test("Live Activity content-state tracks working and needs-you sessions", async 
     transport: { config, client: apns.client },
     titleFor: async (sessionID) => (sessionID === "ses_work" ? "Upgrade billing API" : undefined),
     now: () => now,
+    clearLingerMs: 0,
   })
 
   await tracker.handle({ type: "session.status", data: { sessionID: "ses_work", status: { type: "busy" } } })
@@ -285,6 +286,54 @@ test("push-to-start is used once when no activity token is registered yet, then 
   assert.equal(apns.requests.length, 2)
   assert.equal(apns.requests[1]!.path, "/3/device/" + ACTIVITY_TOKEN)
   assert.equal((apns.requests[1]!.body.aps as Record<string, any>).event, "update")
+  apns.close()
+})
+
+test("a finished Live Activity shows All clear and lingers before the end push", async () => {
+  sandbox()
+  const apns = await fakeAPNs()
+  const config: PushConfig = { ...base, liveActivityTokens: { act1: ACTIVITY_TOKEN } }
+  const tracker = new LiveActivityTracker({
+    transport: { config, client: apns.client },
+    titleFor: async () => "Upgrade billing API",
+    clearLingerMs: 50,
+  })
+
+  await tracker.handle({ type: "session.status", data: { sessionID: "ses_1", status: { type: "busy" } } })
+  assert.equal(apns.requests.length, 1)
+  await tracker.handle({ type: "session.idle", data: { sessionID: "ses_1" } })
+  // Not ended yet: a final "All clear" update goes out first.
+  assert.equal(apns.requests.length, 2)
+  const clearAps = apns.requests[1]!.body.aps as Record<string, any>
+  assert.equal(clearAps.event, "update")
+  assert.deepEqual(clearAps["content-state"].working, [])
+  assert.deepEqual(clearAps["content-state"].needsYou, [])
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(apns.requests.length, 3)
+  const endAps = apns.requests[2]!.body.aps as Record<string, any>
+  assert.equal(endAps.event, "end")
+  apns.close()
+})
+
+test("a new run inside the grace window cancels the scheduled end", async () => {
+  sandbox()
+  const apns = await fakeAPNs()
+  const config: PushConfig = { ...base, liveActivityTokens: { act1: ACTIVITY_TOKEN } }
+  const tracker = new LiveActivityTracker({
+    transport: { config, client: apns.client },
+    titleFor: async () => "Upgrade billing API",
+    clearLingerMs: 80,
+  })
+
+  await tracker.handle({ type: "session.status", data: { sessionID: "ses_1", status: { type: "busy" } } })
+  await tracker.handle({ type: "session.idle", data: { sessionID: "ses_1" } })
+  assert.equal(apns.requests.length, 2)
+  await tracker.handle({ type: "session.status", data: { sessionID: "ses_2", status: { type: "busy" } } })
+  assert.equal(apns.requests.length, 3)
+  await new Promise((resolve) => setTimeout(resolve, 130))
+  assert.equal(apns.requests.length, 3, "no end push after a new run resumed the activity")
+  assert.equal(apns.requests.every((request) => (request.body.aps as Record<string, any>).event !== "end"), true)
+  tracker.dispose()
   apns.close()
 })
 

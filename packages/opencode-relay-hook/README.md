@@ -30,9 +30,13 @@ A config with only a phone token (no Watch `token`) is valid.
     `permission.replied` / `form.replied` clear it.
   - With registered activity tokens, every change sends an ActivityKit
     `update` push (`apns-push-type: liveactivity`, topic
-    `<phoneTopic>.push-type.liveactivity`) and an `end` when everything is
-    clear. With no activity tokens yet, the push-to-start token gets one
-    `start` push when a run begins.
+    `<phoneTopic>.push-type.liveactivity`). When everything finishes it sends
+    a final "All clear" `update` and keeps the activity up for a grace period
+    (`DEFAULT_CLEAR_LINGER_MS`, 15 minutes) before the `end` push — a new run
+    inside that window cancels the scheduled end. Tokens throwing 410 /
+    `BadDeviceToken` are dropped so the next run can push-to-start. With no
+    activity tokens yet, the push-to-start token gets one `start` push when a
+    run begins.
   - `content-state` matches `SessionActivityAttributes.ContentState` in the
     OpenWatch app (`needsYou`, `working`, `updatedAt`, `connected`), with
     `updatedAt` in seconds since the Apple reference date.
